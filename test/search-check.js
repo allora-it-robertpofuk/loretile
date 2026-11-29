@@ -1,45 +1,41 @@
 // Search modes (wiki/Graph-Store.md): verbatim — the text as written (a phrase);
-// semantic — by meaning (the query's vector, made by the provider, against the
-// vectors the background embedder made); hybrid (default) — words fused with
-// meaning. Embeddings are mocked: the join topic's wording («склеивает») and the
-// query «соединение данных» → [1,0], everything else → [0,1].
-// Usage: serve public/ (after make engines), then: node test/search-check.js [baseUrl]
-const fs = require('fs');
-const puppeteer = require('puppeteer-core');
-const BASE = process.argv[2] || 'http://localhost:8291';
+// semantic — by meaning (the query's vector against the vectors the server's
+// background embedder made); hybrid (default) — words fused with meaning.
+// The server's search (api/graphs/<id>/search). Embeddings come from a fake
+// gateway here: the join topic's wording («склеивает») and the query
+// «соединение данных» → [1,0], everything else → [0,1].
+// Usage: node test/search-check.js (it starts the server: test/lib/app.js)
+const http = require('http');
+const { startApp, demoLog } = require('./lib/app');
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
-const SQL = fs.readFileSync(__dirname + '/../kg/demo/sql.ru.edn', 'utf8').split('\n').filter((l) => l.trim() && !l.startsWith(';'));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 (async () => {
-  const browser = await puppeteer.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', headless: 'new', args: ['--no-sandbox', '--disable-gpu'] });
-  try {
-    const page = await browser.newPage();
-    await page.evaluateOnNewDocument(() => {
-      window.__embedded = 0;
-      const orig = window.fetch.bind(window);
-      window.fetch = (url, opts) => {
-        if (!String(url).endsWith('/embeddings')) return orig(url, opts);
-        const body = JSON.parse(opts.body);
-        window.__embedded += body.input.length;
-        const data = body.input.map((t, index) => ({ index, embedding: /склеива|соединение данных/i.test(t) ? [1, 0] : [0, 1] }));
-        return Promise.resolve(new Response(JSON.stringify({ data, usage: { total_tokens: 10 } }), { status: 200 }));
-      };
+  let embedded = 0;
+  const gateway = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c));
+    req.on('end', () => {
+      const input = JSON.parse(body).input;
+      embedded += input.length;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ data: input.map((t, index) => ({ index, embedding: /склеива|соединение данных/i.test(t) ? [1, 0] : [0, 1] })),
+                               usage: { total_tokens: 10 } }));
     });
-    await page.goto(BASE, { waitUntil: 'networkidle0' });
-    await page.evaluate(() => new Promise((ok) => { localStorage.clear(); const q = indexedDB.deleteDatabase('loretile'); q.onsuccess = q.onerror = q.onblocked = ok; }));
-    await page.evaluate((log) => {
-      localStorage.setItem('loretile-locale', 'ru');
-      for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
-      localStorage.setItem('loretile-kg-log', log);
-      localStorage.setItem('loretile-llm-config', '{:preset :custom :shape :openai-compat :url "https://x.test/v1/chat/completions" :model "m" :key "k" :embed-url "https://x.test/v1/embeddings" :embed-model "emb"}');
-    }, '[' + SQL.join(' ') + ']');
-    await page.reload({ waitUntil: 'networkidle0' });
-    await page.waitForFunction(() => window.loretileGraphStore && window.loretileGraphStore.ready() && window.loretileGraphStore.current(), { timeout: 60000, polling: 250 });
-    // the background embedder fills the vectors (a rebuild right after boot waits ~5 s)
-    await page.waitForFunction(() => window.__embedded > 20, { timeout: 60000, polling: 250 });
-    await new Promise((r) => setTimeout(r, 1500));
-    const s = (q, mode) => page.evaluate((q, mode) => window.loretileGraphStore.search(q, mode), q, mode);
+  });
+  await new Promise((ok) => gateway.listen(0, ok));
+  const app = await startApp({ shape: 'openai-compat',
+    env: { LLM_EMBED_URL: `http://127.0.0.1:${gateway.address().port}/v1/embeddings`, LLM_EMBED_MODEL: 'emb' } });
+  try {
+    await app.seed('demo', demoLog('sql.ru'));
+    // the background embedder fills the vectors (it polls every 5 s)
+    for (let i = 0; i < 240 && embedded <= 20; i++) await sleep(250);
+    await sleep(2000);
+    const s = async (q, mode) => {
+      const rows = await fetch(`${app.base}api/graphs/demo/search?q=${encodeURIComponent(q)}${mode ? '&mode=' + mode : ''}`).then((r) => r.json());
+      return rows.map(([id, cls, title, short, parent, score]) => ({ id, class: cls, title, short, parent, score }));
+    };
 
     const v1 = await s('склеивает строки двух таблиц', 'verbatim');
     check(v1.length > 0 && v1[0].id === 'join', `verbatim: the phrase as written finds «join» (${v1.map((h) => h.id).join(', ')})`);
@@ -53,13 +49,14 @@ const SQL = fs.readFileSync(__dirname + '/../kg/demo/sql.ru.edn', 'utf8').split(
     check(hy.length > 0 && (hy[0].id === 'join' || hy[0].parent === 'join'), `hybrid (the default) finds by meaning too (${hy.slice(0, 3).map((h) => h.id).join(', ')})`);
     const hy2 = await s('GROUP BY');
     check(hy2.some((h) => h.id === 'group-by' || h.parent === 'group-by'), `hybrid finds by words too (${hy2.slice(0, 3).map((h) => h.id).join(', ')})`);
-    const calls = await page.evaluate(() => window.__embedded);
+    const calls = embedded;
     await s('соединение данных', 'semantic');
-    check(await page.evaluate(() => window.__embedded) === calls, 'a query asked again is not embedded again');
+    check(embedded === calls, 'a query asked again is not embedded again');
   } catch (e) {
     console.log('CHECK CRASHED', e); failures++;
   } finally {
-    await browser.close();
+    await app.stop();
+    gateway.close();
   }
   console.log(failures ? `search: ${failures} FAILED` : 'search: OK');
   process.exit(failures ? 1 : 0);

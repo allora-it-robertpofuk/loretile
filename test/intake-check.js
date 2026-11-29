@@ -4,13 +4,13 @@
 // its graph (cards from another graph cannot be accepted), «new
 // conversation» asks before shelving undecided cards, and a ghost on the
 // map reopens the shelved sitting that proposed it.
-// Usage: serve public/, then: node test/intake-check.js [baseUrl]
+// Usage: node test/intake-check.js (it starts the server: test/lib/app.js)
 
 const fs = require('fs');
 const path = require('path');
 const puppeteer = require('puppeteer-core');
 const G = require('./lib/graphs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const CHROME = process.env.CHROME_BIN || '/usr/bin/google-chrome';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
@@ -24,6 +24,8 @@ fs.writeFileSync(FIXTURE, Array.from({ length: 12 }, (_, i) =>
   `[стр. ${i + 1}] Topic ${i + 1} ` + 'lorem ipsum dolor sit amet '.repeat(92)).join('\n'));
 
 (async () => {
+  const app = await startApp({ shape: 'anthropic' });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: CHROME, headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
   });
@@ -38,7 +40,7 @@ fs.writeFileSync(FIXTURE, Array.from({ length: 12 }, (_, i) =>
     const orig = window.fetch.bind(window);
     window.__calls = [];
     window.fetch = (url, opts) => {
-      if (!String(url).includes('api.anthropic.com')) return orig(url, opts);
+      if (!String(url).endsWith('api/llm')) return orig(url, opts);
       const body = JSON.parse(opts.body);
       const user = body.messages[0].content;
       window.__calls.push(body.system.includes('Разбей') ? 'topics' : 'links');
@@ -67,8 +69,6 @@ fs.writeFileSync(FIXTURE, Array.from({ length: 12 }, (_, i) =>
   await page.evaluate(() => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done'].forEach((k) => localStorage.setItem(k, '1'));
-    localStorage.setItem('loretile-llm-config',
-      '{:preset :anthropic :shape :anthropic :url "https://api.anthropic.com/v1/messages" :model "test" :key "sk-test"}');
   });
   await page.goto(BASE + '#/chat', { waitUntil: 'networkidle0' });
   await page.reload({ waitUntil: 'networkidle0' });
@@ -169,6 +169,7 @@ fs.writeFileSync(FIXTURE, Array.from({ length: 12 }, (_, i) =>
 
   fs.unlinkSync(FIXTURE);
   await browser.close();
+  await app.stop();
   console.log(failures === 0 ? 'INTAKE CHECK OK' : 'INTAKE CHECK FAILED: ' + failures);
   process.exit(failures === 0 ? 0 : 1);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(2); });

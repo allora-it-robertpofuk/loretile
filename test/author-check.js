@@ -2,14 +2,16 @@
 // author id; the name set in Settings is written into each graph the person
 // changes (a `[:graph-set {:authors {id name}}]` change), and the topic panel and the exports say who
 // added and last changed a topic.
-// Usage: serve public/ on :8291; node test/author-check.js
+// Usage: node test/author-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
 
 (async () => {
+  const app = await startApp({ demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', headless: 'new', args: ['--no-sandbox', '--disable-gpu'] });
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.log('PAGE ERROR', e.message));
@@ -19,7 +21,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     const click = HTMLAnchorElement.prototype.click;
     HTMLAnchorElement.prototype.click = function () { if (!this.download) click.call(this); };
   });
-  const log = () => page.evaluate(() => loretileLog() || '');
+  const log = () => page.evaluate(async () => (await loretileLog()) || '');
   const evs = async () => (await log()).split(/(?=\{:ev\/)/);
   // the change that names an author: [:graph-set {:authors {"a-…" "Name"}}]
   const namings = async () => (await evs()).filter((x) => /\[:graph-set \{:authors \{/.test(x));
@@ -38,7 +40,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
   });
   await page.reload({ waitUntil: 'networkidle0' }); await sleep(400);
-  await page.click('.load-demo'); await sleep(1500);
+  await page.click('.load-demo'); await app.loaded(page); await sleep(500);
   check((await page.evaluate(() => localStorage.getItem('loretile-author'))) === null, 'only reading writes no author record');
 
   // no name yet: changes carry the device id, nothing names it, the panel stays quiet
@@ -85,12 +87,13 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   // refuses — undo stuck there for the session (code review 2026-11-25)
   // (the FIRST naming's reverse is {:authors nil}): undo the whole session —
   // it must reach the very first topic, made before any name
-  const n = await page.evaluate(() => { let k = 0; while (k < 20 && loretile.store.undo_BANG_()) k++; return k; });
+  const n = await page.evaluate(async () => { let k = 0; while (k < 20 && await loretile.store.undo_BANG_()) k++; return k; });
   const err = await page.evaluate(() => cljs.core.pr_str(cljs.core.deref(loretile.store.last_error)));
   check(err === 'nil' && new RegExp(`:node-remove "${tid}"`).test((await log()).slice(-600)),
     `undo passes over both namings back to the first topic (${n} undos, error ${err})`);
 
   await browser.close();
+  await app.stop();
   console.log(failures ? 'AUTHOR CHECK FAILED' : 'AUTHOR CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

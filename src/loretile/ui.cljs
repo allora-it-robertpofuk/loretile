@@ -18,7 +18,6 @@
             [loretile.learn :as learn]
             [loretile.llm :as llm]
             [loretile.profile :as profile]
-            [loretile.merge :as mrg]
             [loretile.changesets :as cs]
             [loretile.store :as store]
             [loretile.sync :as sync]
@@ -977,7 +976,7 @@
        [:text.node-label {:y (+ R 16) :opacity 0.75} (:title prop)]
        [:text.node-sub {:y (+ R 30)} (t :ui/ghost-hint)]])))
 
-(declare rail fullscreen-btn legend-btn layout-btn demos demos-on? pick-demo! merge-badge changeset-badge asof-btn color-scheme node-words edge-label edge-open filter-btn prop-filter)
+(declare rail fullscreen-btn legend-btn layout-btn demos demos-on? pick-demo! demos-here changeset-badge asof-btn color-scheme node-words edge-label edge-open filter-btn prop-filter)
 
 (defn- mount-map!
   "Size the sim to the svg, seed the viewport once, bind the wheel once.
@@ -1007,7 +1006,7 @@
       ;; the map's colour scheme is a graph property (Denis 2026-11-19); a
       ;; graph describing types defaults to the blueprint look
       [:div.map-wrap {:class (str "scheme-" (color-scheme kg))}
-       [:div.map-tools [legend-btn] [layout-btn] [fullscreen-btn] [asof-btn] [filter-btn] [merge-badge] [changeset-badge]]
+       [:div.map-tools [legend-btn] [layout-btn] [fullscreen-btn] [asof-btn] [filter-btn] [changeset-badge]]
        ;; backend mode: the graph's seed is on its way from the server
        (when (store/loading?) [:div.hood-note.graph-loading (t :ui/server-graphs-loading)])
        ;; a big graph says what part of it the map shows, and how to move
@@ -1031,11 +1030,11 @@
            [:a.btn {:href "#/chat"} [icons/icon :chat] (t :ui/assistant)]]
           ;; kintale's «load demo» — three subjects, one per pitch (not on an
           ;; ontology's map: a demo is content, never a vocabulary)
-          (when (and demos-on? (not (:ontology-graph? kg)))
+          (when-let [ds (when-not (:ontology-graph? kg) (seq (demos-here)))]
             [:<>
              [:p.muted.empty-or (t :ui/empty-or)]
              [:div.demo-pick
-              (for [[slug kt kb] demos]
+              (for [[slug kt kb] ds]
                 ^{:key slug}
                 [:button.primary.demo-row {:class (when (= slug :sql) "load-demo")
                                            :on-click #(pick-demo! slug)}
@@ -2253,11 +2252,8 @@
           [:a.btn.primary.take-course {:href (str "#/learn/" id)} [icons/icon :graph] (t :ui/take-course)]
           ;; the other half of publish-and-pin: without this the cut can never
           ;; advance, so edits made after publishing reach NOBODY, ever
-          (let [changed (if @store/remote?
-                          ;; backend mode: the server counts them (no log here); 0 while it answers
-                          (or (:changes (sync/view @store/current {:course id})) 0)
-                          (let [head (store/graph-events @store/current)]
-                            (fold/course-changes kg head (fold/publication-cut head id) course)))]
+          ;; the server counts them (no log here); 0 while it answers
+          (let [changed (or (:changes (sync/view @store/current {:course id})) 0)]
             [:button.btn.republish
              {:disabled (or (zero? changed) (not (every? :ready? targets)) (some :deprecated? prereqs))
               :title (if (and (every? :ready? targets) (not-any? :deprecated? prereqs))
@@ -2399,12 +2395,6 @@
       :group (t :ui/hat-author)
       :hint (if (:current? s) (t :ui/session-now) (t :ui/session-word))
       :run #(do (chat/open-past! s) (goto! "#/chat"))})
-   (for [[k v] (when-not llm/backend llm/presets)]
-     {:label (t :ui/model-label {"{label}" (:label v)})
-      :icon :gear
-      :hint (when (= k (:preset (llm/config))) (t :ui/current-hint))
-      :run #(do (llm/save-config! (merge (llm/config) v {:preset k}))
-                (snack! (t :ui/model-label {"{label}" (:label v)})))})
    (topic-rows kg)))
 
 ;; every topic as a palette row, built once per graph value — rebuilt per
@@ -2509,7 +2499,6 @@
        :duplicate (t :ui/error-duplicate)
        :in-course (t :ui/error-in-course)
        :storage-full (t :ui/error-storage-full)
-       :old-format (t :ui/error-old-format {"{n}" detail})
        :unknown-route (t :ui/error-unknown-route {"{route}" detail})
        :relation-exists (t :ui/error-relation-exists {"{id}" detail})
        :invalid-schema (t :ui/error-invalid-schema {"{detail}" (pr-str detail)})
@@ -2522,6 +2511,7 @@
        :ontology-breaks-data (t :ui/error-ontology-breaks-data {"{detail}" (pr-str detail)})
        :no-whole-ontology (t :ui/error-no-whole-ontology)
        :ontology-in-use (t :ui/error-ontology-in-use)
+       :graph-deleted (t :ui/error-graph-deleted {"{title}" detail})
        :bad-profile (t :ui/error-bad-profile {"{detail}" (pr-str detail)})
        :bad-ontology (t :ui/error-bad-ontology {"{detail}" (str detail)})
        :bad-split (t :ui/error-bad-split {"{detail}" (t (keyword "ui" (str "split-why-" (name detail))))})
@@ -2531,7 +2521,6 @@
        :graph-switched-elsewhere (t :ui/error-graph-switched {"{title}" (store/graph-title detail)})
        :demo-unavailable (t :ui/error-demo-unavailable)
        :bad-object-link (t :ui/error-bad-object-link)
-       :merge-unavailable (t :ui/merge-error {"{e}" detail})
        :past-view (t :ui/error-past-view)
        :not-loaded (t :ui/error-not-loaded)
        (pr-str [error detail])))
@@ -2625,15 +2614,6 @@
           (when at
             [:button.primary.asof-now {:on-click #(do (reset! store/as-of nil) (reset! open false))} (t :ui/asof-now)])])])))
 
-(defn- merge-badge
-  "Merge files waiting for the open graph (loretile.merge): a count on the
-   map, the list itself in the drawer. Absent when nothing waits."
-  []
-  (let [n (count (mrg/pending))]
-    (when (pos? n)
-      [:button.merge-badge.nav-merges {:title (t :ui/merges) :on-click #(reset! drawer-open true)}
-       [icons/icon :inbox] (t :ui/merge-badge {"{n}" n})])))
-
 (defn- changeset-badge
   "Changesets waiting for the open graph (wiki/Changesets.md): a count on the
    map, the list in the drawer. Absent when nothing waits."
@@ -2696,21 +2676,40 @@
 
 (defonce demo-picker-open (r/atom false))
 
+(defn- demo-title
+  "A demo graph's title in the UI's language — the server seeds them as
+   demo-<slug> (loretile.server.demos) and the logs carry none. nil otherwise."
+  [id]
+  (some (fn [[slug kt _]] (when (= id (str "demo-" (name slug))) (t kt))) demos))
+
+(defn- demos-here
+  "The demos the server holds (it seeds them once, into an empty database):
+   a demo it lacks is not offered — picking it opened an empty graph."
+  []
+  (let [l @sync/listed]
+    (when (and demos-on? (sequential? l))
+      (let [ids (set (map :id l))]
+        (filter #(ids (str "demo-" (name (first %)))) demos)))))
+
 (defn- pick-demo!
-  "Each demo lands in a graph of its own; picking one already loaded just
-   switches to it. Nothing is replaced, so nothing to confirm."
+  "Each demo is a graph of its own the server seeded; picking one already
+   open here just switches to it, otherwise it is opened from the server.
+   Nothing is replaced, so nothing to confirm."
   [slug]
-  (let [[_ kt _] (first (filter #(= slug (first %)) demos))]
-    (store/load-demo! slug (t kt)))
+  (let [[_ kt _] (first (filter #(= slug (first %)) demos))
+        id (str "demo-" (name slug))]
+    (if (some #(= id (:id %)) @store/graphs)
+      (store/switch-graph! id)
+      (sync/open-server-graph! {:id id :title (t kt)})))
   (reset! demo-picker-open false)
   (goto! "#/"))
 
 (defn demo-picker []
-  (when (and demos-on? @demo-picker-open)
+  (when-let [ds (when @demo-picker-open (seq (demos-here)))]
     [:div.modal {:on-click #(reset! demo-picker-open false)}
      [:div.form {:on-click #(.stopPropagation %)}
       [:h3 [icons/icon :graph] " " (t :ui/demos-title)]
-      (for [[slug kt kb] demos]
+      (for [[slug kt kb] ds]
         ^{:key slug}
         [:button.demo-row {:class (when (= slug :sql) "load-demo")
                            :on-click #(pick-demo! slug)}
@@ -2753,7 +2752,6 @@
   (let [{:keys [tokens calls corrupt]} (llm/usage) budget (llm/daily-budget)]
     [:section.budget
      [:h3 (t :ui/budget-heading)]
-     (when-not llm/backend [:p.muted (t :ui/budget-lead)])
      [:input.budget-input {:type "number" :min 1000 :step 10000 :default-value budget
                            :on-change #(llm/set-daily-budget! (js/parseInt (.. % -target -value)))}]
      [:p.muted.budget-usage (t :ui/budget-usage {"{used}" tokens "{budget}" budget "{calls}" calls})]
@@ -3076,7 +3074,21 @@
 ;; opened, renamed, exported and deleted. Delete is absent for an ontology a
 ;; graph on this device still uses.
 
-(defn- entity-row [g]
+(defn- graph-actions
+  "Archive (or bring back) and delete — for a graph on this device or only on
+   the server. Delete is absent for an ontology a graph here still uses."
+  [g refresh!]
+  (let [id (:id g)]
+    [:<>
+     [:button.archive {:on-click #(-> (store/archive-graph! id (not (:archived g))) (p/then refresh!))}
+      (t (if (:archived g) :ui/unarchive :ui/archive))]
+     (when (empty? (store/ontology-users id))
+       [:button.delete {:title (t :ui/delete) :aria-label (t :ui/delete)
+                        :on-click #(when (js/confirm (t :ui/delete-confirm {"{title}" (:title g)}))
+                                     (-> (sync/delete-graph! id) (p/then refresh!)))}
+        [icons/icon :trash]])]))
+
+(defn- entity-row [g refresh!]
   (let [id (:id g)
         open? (= id @store/current)
         users (store/ontology-users id)]
@@ -3089,17 +3101,21 @@
      [:span.entity-actions
       [:button.rename {:title (t :ui/rename) :aria-label (t :ui/rename)
                        :on-click #(when-let [v (js/prompt (t :ui/rename-prompt) (:title g))]
-                                    (when (seq (str/trim v)) (store/rename-graph! id (str/trim v))))}
+                                    (when (seq (str/trim v)) (-> (store/rename-graph! id (str/trim v)) (p/then refresh!))))}
        [icons/icon :pencil]]
       [:button.export-log {:title (t :ui/export) :on-click #(store/export-edn! id)} "edn"]
       [:button.export-agent {:title (t :ui/export-agent) :on-click #(store/export-md! id)} "md"]
       [:button.export-ttl {:title (t :ui/export-turtle) :on-click #(store/export-ttl! id)} "ttl"]
-      ;; a graph other graphs use as their ontology is not deleted under them
-      (when (empty? users)
-        [:button.delete {:title (t :ui/delete) :aria-label (t :ui/delete)
-                         :on-click #(when (js/confirm (t :ui/delete-confirm {"{title}" (:title g)}))
-                                      (store/delete-graph! id))}
-         [icons/icon :trash]])]]))
+      [graph-actions g refresh!]]]))
+
+(defn- server-row [g refresh!]
+  [:li.entity-row.server-row
+   [:span.entity-title (:title g)]
+   [:span.muted.entity-meta (t :ui/server-graph-meta {"{n}" (or (:events g) 0)})]
+   [:span.entity-actions
+    [:button.open-server {:on-click #(-> (sync/open-server-graph! g) (.then (fn [id] (when id (goto! "#/")))))}
+     (t :ui/open)]
+    [graph-actions g refresh!]]])
 
 (defn- import-graph-button []
   [:label.btn.import-graph {:role "button" :tab-index 0} [icons/icon :inbox] (t :ui/import)
@@ -3110,44 +3126,49 @@
                                (.then #(store/after! (store/import-as-new-graph! (str/replace (.-name f) #"\.edn$" "") %)
                                                      (fn [id] (when id (goto! "#/"))))))))}]])
 
-(defn- server-graphs-section
-  "Graphs the server keeps that this device does not have yet — opening one
-   brings it here (wiki/Graph-Sync.md)."
+(defn graphs-page
+  "Every graph: this device's, then the server's not opened here yet
+   (wiki/Graph-Sync.md); archived ones apart, at the end."
   []
-  (let [listed (r/atom nil)]
-    (-> (sync/server-graphs) (.then #(reset! listed %)) (.catch #(reset! listed :error)))
+  (let [listed sync/listed
+        refresh! (fn [& _] (sync/refresh-list!))]
+    (refresh!)
     (fn []
-      (let [here (set (map :id @store/graphs))
-            others (when (sequential? @listed) (remove #(here (:id %)) @listed))]
-        [:section.server-graphs
-         [:h3 (t :ui/server-graphs)]
-         (cond
-           (nil? @listed) [:p.muted (t :ui/server-graphs-loading)]
-           (= :error @listed) [:p.muted (t :ui/server-graphs-offline)]
-           (empty? others) [:p.muted (t :ui/server-graphs-none)]
-           :else
-           [:ul.entity-list
-            (for [g others]
-              ^{:key (:id g)}
-              [:li.entity-row.server-row
-               [:span.entity-title (or (:title g) (:id g))]
-               [:span.muted.entity-meta (t :ui/server-graph-meta {"{n}" (or (:events g) 0)})]
-               [:span.entity-actions
-                [:button.open-server {:on-click #(-> (sync/open-server-graph! g) (.then (fn [id] (when id (goto! "#/")))))}
-                 (t :ui/open)]]])])]))))
-
-(defn graphs-page []
-  [:div.settings-page.graphs-page
-   [:a.back {:href "#/"} (t :ui/back-to-map)]
-   [:h2 (t :ui/graphs)]
-   [:div.page-actions
-    [:button.primary.new-graph {:on-click #(new-graph-asked!)} [icons/icon :plus] (t :ui/new-graph)]
-    (when demos-on?
-      [:button.add-demo {:on-click #(reset! demo-picker-open true)} [icons/icon :graph] (t :ui/demos-title)])
-    [import-graph-button]]
-   [:ul.entity-list
-    (for [g @store/graphs] ^{:key (:id g)} [entity-row g])]
-   (when sync/enabled? [server-graphs-section])])
+      (let [rows (when (sequential? @listed)
+                   (into {} (map (juxt :id #(update % :title (fn [title] (or title (demo-title (:id %))))))) @listed))
+            ;; the server's title and archived win: another device may have changed them
+            here (mapv #(let [srv (get rows (:id %))]
+                          (cond-> (assoc % :archived (boolean (if srv (:archived srv) (:archived %))))
+                            (:title srv) (assoc :title (:title srv))))
+                       @store/graphs)
+            mine (set (map :id here))
+            others (remove (comp mine :id) (vals rows))
+            archived (concat (filter :archived here) (filter :archived others))]
+        [:div.settings-page.graphs-page
+         [:a.back {:href "#/"} (t :ui/back-to-map)]
+         [:h2 (t :ui/graphs)]
+         [:div.page-actions
+          [:button.primary.new-graph {:on-click #(new-graph-asked!)} [icons/icon :plus] (t :ui/new-graph)]
+          (when (seq (demos-here))
+            [:button.add-demo {:on-click #(reset! demo-picker-open true)} [icons/icon :graph] (t :ui/demos-title)])
+          [import-graph-button]]
+         [:ul.entity-list
+          (for [g (remove :archived here)] ^{:key (:id g)} [entity-row g refresh!])]
+         [:section.server-graphs
+          [:h3 (t :ui/server-graphs)]
+          (cond
+            (nil? @listed) [:p.muted (t :ui/server-graphs-loading)]
+            (= :error @listed) [:p.muted (t :ui/server-graphs-offline)]
+            (empty? (remove :archived others)) [:p.muted (t :ui/server-graphs-none)]
+            :else [:ul.entity-list
+                   (for [g (sort-by :id (remove :archived others))] ^{:key (:id g)} [server-row g refresh!])])]
+         (when (seq archived)
+           [:section.archived-graphs
+            [:h3 (t :ui/archived-graphs)]
+            [:ul.entity-list
+             (for [g archived]
+               ^{:key (:id g)}
+               (if (mine (:id g)) [entity-row g refresh!] [server-row g refresh!]))]])]))))
 
 (defn settings-page []
   [:div.settings-page
@@ -3168,22 +3189,9 @@
        [:button {:class (when (= theme-val @theme) "on") :on-click #(set-theme! theme-val)} (t label-key)])]]
    [:section
     [:h3 [icons/icon :chat] (t :ui/assistant-heading)]
-    (if llm/backend
-      [:p.muted (t :chat/model-prefix) (:model (llm/config))]
-      [chat/config-fields])]
+    [:p.muted (t :chat/model-prefix) (:model (llm/config))]]
    [budget-section]
-   [author-section]
-   (when (or (not llm/backend) (mrg/url))
-     [:section.merges
-      [:h3 [icons/icon :inbox] (t :ui/merges)]
-      (when-not llm/backend
-        [:<>
-         [:p.muted (t :ui/merges-lead)]
-         [:input.merge-url {:type "url" :default-value (mrg/url) :placeholder (t :ui/merge-url-placeholder)
-                            :on-change #(mrg/set-url! (.. % -target -value))}]])
-      (cond
-        @mrg/error [:p.key-status.bad (t :ui/merge-error {"{e}" @mrg/error})]
-        (mrg/url) [:p.muted (t :ui/merge-count {"{n}" (count (mrg/pending))})])])])
+   [author-section]])
 
 (defn drawer []
   (when @drawer-open
@@ -3207,15 +3215,6 @@
          ;; 2026-11-19): open, rename, export, delete — the drawer only navigates
          [:a.nav-graphs {:role "button" :tab-index 0 :on-click #(go "#/graphs")} [icons/icon :graph] (t :ui/graphs)]
          [:div.dsep]
-         ;; merge files waiting on the bucket for the open graph (loretile.merge)
-         (when-let [ms (seq (mrg/pending))]
-           [:<>
-            [:div.dsec (t :ui/merges)]
-            (for [k ms]
-              ^{:key k}
-              [:a.merge-row {:role "button" :tab-index 0
-                             :on-click (fn [] (close!) (mrg/pick! k) (goto! "#/chat"))}
-               [icons/icon :inbox] (mrg/title-of k)])])
          ;; changesets the server holds for the open graph (wiki/Changesets.md)
          (when-let [css (seq @cs/pending)]
            [:<>

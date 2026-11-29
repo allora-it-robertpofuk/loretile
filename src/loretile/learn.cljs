@@ -443,16 +443,10 @@
    publication. Reusing the rendered course carried the old pin forward."
   [course-id]
   (let [found (store/find-course course-id)]
-    (if @store/remote?
-      ;; backend mode: the server folds the newest publication (no log here)
-      (p/let [{:keys [kg cut]} (sync/view! (:id found) {:course course-id})]
-        (when-let [course (get-in kg [:courses course-id])]
-          (start! kg (assoc course :graph-id (:id found) :pin cut))))
-      (let [evs (store/graph-events (:id found))
-            cut (fold/publication-cut evs course-id)
-            kg (fold/kg (fold/events-at evs cut))]
-        (when-let [course (get-in kg [:courses course-id])]
-          (start! kg (assoc course :graph-id (:id found) :pin cut)))))))
+    ;; the server folds the newest publication (no log here)
+    (p/let [{:keys [kg cut]} (sync/view! (:id found) {:course course-id})]
+      (when-let [course (get-in kg [:courses course-id])]
+        (start! kg (assoc course :graph-id (:id found) :pin cut))))))
 
 (defn- start-learning! [kg course]
   (upd! assoc :stage :learn)
@@ -505,13 +499,9 @@
                 (upd! assoc :pin (:pin course2))
                 (say! {:kind :narration :text (t :learn/plan-lead-again)})
                 (enter-plan! kg2 course2)))]
-    (if @store/remote?
-      ;; backend mode: the server folds the newest publication (no log here)
-      (-> (p/let [{kg2 :kg cut :cut} (sync/view! gid {:course (:id course)})] (go! kg2 cut))
-          (p/catch (fn [_] (go! kg (:pin course)))))
-      (let [evs (store/graph-events gid)
-            cut (fold/publication-cut evs (:id course))]
-        (go! (if (seq evs) (fold/kg (fold/events-at evs cut)) kg) cut)))))
+    ;; the server folds the newest publication (no log here)
+    (-> (p/let [{kg2 :kg cut :cut} (sync/view! gid {:course (:id course)})] (go! kg2 cut))
+        (p/catch (fn [_] (go! kg (:pin course)))))))
 
 (defn- answer! [kg course entry correct? choice]
   (let [{:keys [ctx concept item]} entry
@@ -1128,18 +1118,11 @@
         ;; empty log, which dead-ended the learner with no way out.
         pinned? (= course-id (:course @run))
         gid (or (when pinned? (:graph @run)) (:id found))
-        ;; backend mode: the server folds what this learner sees (no log here) —
-        ;; nil while it is on its way
-        served (when (and @store/remote? gid) (sync/view gid (cond-> {:course course-id} pinned? (assoc :pin (:pin @run)))))
-        evs (if @store/remote? [] (store/graph-events gid))
-        cut (cond @store/remote? (:cut served)
-                  pinned? (:pin @run)
-                  :else (fold/publication-cut evs course-id))
-        ;; a pin that is missing from the log → the newest publication, never HEAD
-        cut (if (or @store/remote? (some #(= cut (:ev/id %)) evs)) cut (fold/publication-cut evs course-id))
-        kg (cond @store/remote? (:kg served)
-                 (seq evs) (fold/kg (fold/events-at evs cut))
-                 :else (:kg found))
+        ;; the server folds what this learner sees (no log here) — nil while it
+        ;; is on its way; a pin missing from the log is the newest publication there
+        served (when gid (sync/view gid (cond-> {:course course-id} pinned? (assoc :pin (:pin @run)))))
+        cut (:cut served)
+        kg (:kg served)
         course (some-> (get-in kg [:courses course-id])
                        (assoc :graph-id gid :pin cut))
         ;; a run keeps teaching what the author has since deprecated: say
@@ -1152,12 +1135,12 @@
                   (filter #(= :deprecated (get-in head [:concepts % :status]))
                           (:order (course-scope kg course))))
         ;; «a new version runs on» only when the newest one no longer has them
-        newer? (and (seq retired) (not= cut (if @store/remote? (:newest served) (fold/publication-cut evs course-id)))
+        newer? (and (seq retired) (not= cut (:newest served))
                     (let [now (some-> (get-in head [:courses course-id]) (#(course-scope head %)) :closure)]
                       (not-any? (set now) retired)))]
     (when course (warm-exercises! kg course))
     (cond
-      (and @store/remote? gid (nil? served))
+      (and gid (nil? served))
       [:div.learn [:p.muted.learn-loading (t :ui/server-graphs-loading)]]
 
       (nil? course)

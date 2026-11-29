@@ -1,13 +1,15 @@
 // In-place editing (kintale's pencil): topic, learning object and question
 // each edit through a change event carrying `:edit :patch`; the change survives a reload.
-// Usage: serve public/ first, then: node test/edit-check.js [baseUrl]
+// Usage: node test/edit-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
 
 (async () => {
+  const app = await startApp({ demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -20,7 +22,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   await page.reload({ waitUntil: 'networkidle0' });
   await sleep(300);
   await page.click('.load-demo');
-  await sleep(2000);
+  await app.loaded(page);
   await page.goto(BASE + '#/c/group-by', { waitUntil: 'networkidle0' });
   await sleep(800);
 
@@ -30,7 +32,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     await page.type(sel, value);
   };
 
-  const editsBefore = await page.evaluate(() => (loretileLog().match(/:edit :patch/g) || []).length);
+  const editsBefore = await page.evaluate(async () => ((await loretileLog()).match(/:edit :patch/g) || []).length);
   // topic: title + definition, as a plain patch
   await page.click('.def-row .pt-edit');
   await sleep(150);
@@ -70,10 +72,11 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   await sleep(800);
   check(/GROUP BY: корзины/.test(await text('.panel-head h2')) && /Отредактированный объект/.test(await text('.lo p'))
     && /Новый вопрос/.test(await text('.item p')), 'edits survive a reload');
-  const versions = await page.evaluate(() => (loretileLog().match(/:edit :patch/g) || []).length) - editsBefore;
+  const versions = await page.evaluate(async () => ((await loretileLog()).match(/:edit :patch/g) || []).length) - editsBefore;
   check(versions === 3, `three edit (:edit :patch) events in the log (got ${versions})`);
 
   await browser.close();
+  await app.stop();
   console.log(failures ? 'EDIT CHECK FAILED' : 'EDIT CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

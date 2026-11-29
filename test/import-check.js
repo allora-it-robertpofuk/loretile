@@ -2,13 +2,13 @@
 // as Turtle, starts a graph (2026-10-23 — the reverse of the RDF export):
 // classes become node types, object properties relations, and the
 // ontology page says what came in and what Loretile does not model.
-// Usage: serve public/ on :8291; node test/import-check.js
+// Usage: node test/import-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
-const G = require('./lib/graphs');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const G = require('./lib/graphs');
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -30,7 +30,10 @@ fs.writeFileSync(TTL, `@prefix : <http://example.org/shop#> .
 const BAD = path.join(dir, 'broken.ttl');
 fs.writeFileSync(BAD, '@prefix : <http://x#> .\n:a :b "unclosed .\n');
 
+
 (async () => {
+  const app = await startApp();
+  const BASE = app.base;
   const browser = await puppeteer.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', headless: 'new', args: ['--no-sandbox', '--disable-gpu'] });
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.log('PAGE ERROR', e.message));
@@ -74,6 +77,7 @@ fs.writeFileSync(BAD, '@prefix : <http://x#> .\n:a :b "unclosed .\n');
   check(/\[:graph-set \{:ontology "[^"]+".*:ontology-copy \{/.test(log) && /:id :performs/.test(log) && !/:id :performed-by/.test(log), 'the bound graph\'s log carries the ontology copy');
 
   await browser.close();
+  await app.stop();
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(failures ? 'IMPORT CHECK FAILED' : 'IMPORT CHECK OK');
   process.exit(failures ? 1 : 0);

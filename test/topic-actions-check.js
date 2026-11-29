@@ -3,14 +3,16 @@
 // restore removed material (an object's :status :active), split a topic (the
 // old node removed and its parts set in one change) and mark one deprecated
 // (:status :deprecated) — through the topic panel, on the SQL demo.
-// Usage: serve public/ first, then: node test/topic-actions-check.js [baseUrl]
+// Usage: node test/topic-actions-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
 
 (async () => {
+  const app = await startApp({ demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -28,7 +30,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
   });
   await page.reload({ waitUntil: 'networkidle0' }); await sleep(300);
-  await page.click('.load-demo'); await sleep(2000);
+  await page.click('.load-demo'); await app.loaded(page);
 
   // 1. question-answered — the demo's open question on LIMIT
   await open('limit');
@@ -88,6 +90,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
 
   await page.screenshot({ path: 'test/shot-topic-actions.png' });
   await browser.close();
+  await app.stop();
   console.log(failures ? `\n${failures} FAILED` : '\nALL PASSED');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

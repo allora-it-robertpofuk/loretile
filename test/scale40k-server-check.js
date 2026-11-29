@@ -1,5 +1,5 @@
 // A big graph kept by the server (wiki/Graph-Store.md): N synthetic topics
-// (default 40 000) stored as one batch, a server on a temp dir, then timed in a
+// (default 40 000) written as one batch into the SQLite event store, a server on it, then timed in a
 // browser: opening it from «На сервере» (the log as JSON + the graph built from
 // the server's rows) and a later boot (the graph from the server's rows again).
 // Asserts the browser's graph is exactly the server's (it keeps no log). Measures —
@@ -17,13 +17,21 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
 
 (async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loretile-big-'));
-  fs.mkdirSync(path.join(dir, 'graphs', 'big'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'graphs', 'big', '000000000001.edn'), bigGraph(N).join('\n') + '\n');
+  const batch = path.join(dir, 'big.edn');
+  fs.writeFileSync(batch, bigGraph(N).join('\n') + '\n');
   fs.writeFileSync(path.join(dir, 'config.edn'), `{:server {:port ${PORT}} :app {:demos false}}`);
   const cp = execFileSync('clojure', ['-Spath'], { cwd: path.join(ROOT, 'server'), env: { ...process.env, CLJ_CONFIG: fs.mkdtempSync(path.join(os.tmpdir(), 'cljcfg-')) } }).toString().trim();
+  // the graph written straight into the event store as one batch; the server builds its projection
+  const DB = path.join(dir, 'loretile.sqlite3');
+  const GRAPHS_URL = 'sqlite://' + DB;
+  execFileSync('java', ['--enable-native-access=ALL-UNNAMED', '-cp', cp, 'clojure.main', '-e', `
+    (require '[clojure.edn :as edn] '[clojure.string :as str] '[loretile.server.events :as ev] '[loretile.server.projection :as proj])
+    (ev/write-batch! (ev/sqlite (proj/open ${JSON.stringify(DB)})) "big" 1
+                     (mapv edn/read-string (remove str/blank? (str/split-lines (slurp ${JSON.stringify(batch)})))))`],
+    { cwd: path.join(ROOT, 'server'), stdio: ['ignore', 'inherit', 'inherit'] });
   const server = spawn('java', ['-Xmx4g', '-cp', cp, 'clojure.main', '-m', 'loretile.server.main'], {
     cwd: path.join(ROOT, 'server'),
-    env: { ...process.env, LORETILE_CONFIG: 'file://' + path.join(dir, 'config.edn'), SERVER_PUBLIC_DIR: path.join(ROOT, 'public'), GRAPHS_URL: 'file://' + path.join(dir, 'graphs') },
+    env: { ...process.env, LORETILE_CONFIG: 'file://' + path.join(dir, 'config.edn'), SERVER_PUBLIC_DIR: path.join(ROOT, 'public'), GRAPHS_URL },
     stdio: ['ignore', 'ignore', 'inherit'],
   });
   const browser = await puppeteer.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', headless: 'new', args: ['--no-sandbox', '--disable-gpu', '--js-flags=--expose-gc'], protocolTimeout: 900000 });

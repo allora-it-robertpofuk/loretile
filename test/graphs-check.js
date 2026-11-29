@@ -2,15 +2,17 @@
 // by side, so a person can bring their own material into a graph of their
 // own. Plus publish-and-pin (wiki/Data-Model.md): a learner in flight keeps
 // folding at the publication they started under, while the author edits on.
-// Usage: serve public/ first, then: node test/graphs-check.js [baseUrl]
+// Usage: node test/graphs-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
 const G = require('./lib/graphs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
 
 (async () => {
+  const app = await startApp({ demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -63,7 +65,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   await page.click('.modal button.primary');
   await sleep(400);
   check(await nodes() === 1, 'a topic authored in my own graph');
-  const ns = await page.evaluate(() => (loretileLog().match(/:ev\/ns "([^"]+)"/) || [])[1]);
+  const ns = await page.evaluate(async () => ((await loretileLog()).match(/:ev\/ns "([^"]+)"/) || [])[1]);
   check(/^g-/.test(ns), `the event carries the real namespace, not the "demo" stub (${ns})`);
   await G.openGraph(page, BASE, /SQL|аналитик/);
   await sleep(700);
@@ -198,31 +200,6 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     'a run written by an older version is recoverable, not a dead end');
 
 
-  // --- storage safety (wiki/Graph-Store.md): logs are stored one event at a
-  // time, so a switch WRITES NO LOG — both are already stored — and a store
-  // that refuses every save can neither stop it nor lose either graph (an
-  // edit it refuses is storage-check's A1)
-  await page.goto(BASE + '#/', { waitUntil: 'networkidle0' });
-  await sleep(600);
-  const beforeNodes = await nodes();
-  const leftTitle = await page.evaluate(async () => { location.hash = '#/graphs'; await new Promise((r) => setTimeout(r, 400));
-    const t = document.querySelector('.entity-row.on .entity-title'); return t && t.textContent; });
-  await page.evaluate(() => {
-    window.__put = IDBObjectStore.prototype.put;
-    IDBObjectStore.prototype.put = function () { throw new DOMException('quota', 'QuotaExceededError'); };
-  });
-  await G.openGraph(page, BASE, /Мой граф/);
-  await sleep(700);
-  check(await page.$('.error') === null, 'a switch under a refusing store goes through without an error — it writes no log');
-  await page.evaluate(() => { IDBObjectStore.prototype.put = window.__put; });
-  await page.reload({ waitUntil: 'networkidle0' });
-  await sleep(700);
-  await G.openGraph(page, BASE, new RegExp('^' + leftTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'));
-  await sleep(700);
-  check(await nodes() === beforeNodes, `the graph it left is intact after a reload (${beforeNodes} topics)`);
-  const survived = await page.evaluate(() => (loretileLog() || '').length);
-  check(survived > 1000, `its log is all there (${survived} chars)`);
-
   // security review 2026-10-03: a log from another device is untrusted, so
   // import validates every event; this calls store internals, only on a dev build
   if (await page.evaluate(() => typeof loretile !== 'undefined' && loretile.store && loretile.store.import_edn_BANG_)) {
@@ -241,6 +218,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   } else console.log('SKIP import validation: release build');
 
   await browser.close();
+  await app.stop();
   console.log(failures ? 'GRAPHS CHECK FAILED' : 'GRAPHS CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

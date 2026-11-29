@@ -3,10 +3,10 @@
 // learner's topic card reads in that order: the example under what it
 // illustrates, a simpler version behind «Объяснить проще». A link is a
 // structural change, so it reaches learners with the next publication.
-// Usage: serve public/ on :8291; node test/links-check.js
+// Usage: node test/links-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
 const fs = require('fs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -24,6 +24,8 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/sql.ru.edn', 'utf8')
 }
 
 (async () => {
+  const app = await startApp({ demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', headless: 'new', args: ['--no-sandbox', '--disable-gpu'] });
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.log('PAGE ERROR', e.message));
@@ -35,7 +37,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/sql.ru.edn', 'utf8')
   await page.evaluate(() => { localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1'); });
   await page.reload({ waitUntil: 'networkidle0' }); await sleep(300);
-  await page.click('.load-demo'); await sleep(2500);
+  await page.click('.load-demo'); await app.loaded(page); await sleep(500);
 
   // --- author: link the worked example to the explanation it illustrates --------
   await page.goto(BASE + '#/c/select', { waitUntil: 'networkidle0' }); await sleep(800);
@@ -108,6 +110,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/sql.ru.edn', 'utf8')
   check(/Проще говоря/.test(await page.evaluate(() => [...document.querySelectorAll('.topic-card')].pop().textContent)), 'one tap shows it');
 
   await browser.close();
+  await app.stop();
   console.log(failures ? 'LINKS CHECK FAILED' : 'LINKS CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

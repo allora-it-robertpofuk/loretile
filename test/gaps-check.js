@@ -3,16 +3,20 @@
 // answer» asks the model to look — among existing nodes here (the nodes
 // have no source) — and proposes the answer as cards; an accepted edge is
 // what closes the gap. The model is a scripted mock.
-// Usage: serve public/ first, then: node test/gaps-check.js [baseUrl]
+// Usage: node test/gaps-check.js (it starts the server: test/lib/app.js)
+const fs = require('fs');
 const path = require('path');
 const puppeteer = require('puppeteer-core');
 const G = require('./lib/graphs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
 
+
 (async () => {
+  const app = await startApp({ shape: 'anthropic' });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -25,7 +29,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     const orig = window.fetch.bind(window);
     window.__calls = []; window.__script = [];
     window.fetch = (url, opts) => {
-      if (String(url).includes('api.anthropic.com')) {
+      if (String(url).endsWith('api/llm')) {
         const body = JSON.parse(opts.body);
         window.__calls.push({ system: body.system, user: body.messages[0].content });
         const reply = window.__script.length > 1 ? window.__script.shift() : window.__script[0];
@@ -41,7 +45,6 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   await page.evaluate(() => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
-    localStorage.setItem('loretile-llm-config', '{:preset :anthropic :shape :anthropic :url "https://api.anthropic.com/v1/messages" :model "test" :key "sk-test"}');
   });
   await page.reload({ waitUntil: 'networkidle0' }); await sleep(400);
 
@@ -75,8 +78,8 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   check((await page.$$('.card-gaps .gap-row')).length === 2, 'one row per node and question');
 
   // «find the answer»: the model picks an existing node; the edge is a card
-  const ids = await page.evaluate(() => {
-    const log = loretileLog();
+  const ids = await page.evaluate(async () => {
+    const log = await loretileLog();
     return { role: (log.match(/:node-set "([^"]+)" \{[^}]*:title "Бухгалтер"/) || [])[1], invoice: (log.match(/:node-set "([^"]+)" \{[^}]*:title "Выставление счёта"/) || [])[1] };
   });
   await page.evaluate((s) => { window.__script = s; window.__calls = []; }, [{ edges: [{ from: ids.role, to: ids.invoice, why: 'счета выставляет бухгалтерия' }], concepts: [], note: 'Нашёл среди существующих узлов.' }]);
@@ -95,7 +98,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   // the second gap: the model answers with an INFERENCE (stated: false) and a
   // topic that repeats an existing one — both cards say so, and neither is
   // ever accepted in bulk (business dogfood 2026-10-15)
-  const checkout = await page.evaluate(() => (loretileLog().match(/:node-set "([^"]+)" \{[^}]*:title "Оформление заказа"/) || [])[1]);
+  const checkout = await page.evaluate(async () => ((await loretileLog()).match(/:node-set "([^"]+)" \{[^}]*:title "Оформление заказа"/) || [])[1]);
   await page.evaluate((s) => { window.__script = s; window.__calls = []; }, [{
     edges: [{ from: ids.role, to: checkout, why: 'бухгалтер, видимо, и оформляет', stated: false }],
     concepts: [{ id: 'kassir', type: 'role', title: 'Кассир', definition: 'на кассе', evidence: '', stated: false },
@@ -121,6 +124,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
 
   await page.screenshot({ path: 'test/shot-gaps.png' });
   await browser.close();
+  await app.stop();
   console.log(failures ? `\n${failures} FAILED` : '\nALL PASSED');
   process.exit(failures ? 1 : 0);
 })();

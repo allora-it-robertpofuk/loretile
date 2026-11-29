@@ -1,7 +1,7 @@
 (ns loretile.server.projection
   "The server's graph projection (wiki/Graph-Store.md, milestone 4): one
-   SQLite file, the SAME tables and the same `apply` as the browser's
-   (public/js/graphstore.js) — nodes and edges with their history
+   SQLite file (the event store's too, loretile.server.events) — nodes and
+   edges with their history
    (from_seq/to_seq), FTS5 over current rows, heads, vectors. `reader` is
    the fold's `Reader` over a graph's current rows, so `fold/guard-with` and
    `fold/delta` run against the tables; `apply-changes!` writes what
@@ -76,7 +76,7 @@
     (dorun (map-indexed (fn [i p] (.setObject s (int (inc i)) p)) params))
     s))
 
-(defn- rows [db sql & params]
+(defn rows [db sql & params]
   (with-open [^ResultSet rs (.executeQuery (bind db sql params))]
     (let [n (.getColumnCount (.getMetaData rs))]
       (loop [acc (transient [])]
@@ -85,7 +85,7 @@
           (persistent! acc))))))
 
 (defn- value [db sql & params] (ffirst (apply rows db sql params)))
-(defn- exec! [db sql & params] (.executeUpdate (bind db sql params)))
+(defn exec! [db sql & params] (.executeUpdate (bind db sql params)))
 
 ;; each relation's current edges as ADJACENCY, per graph, in memory — the
 ;; cycle check walked them through SQL on every new link (≈ 0.3 s at 40k

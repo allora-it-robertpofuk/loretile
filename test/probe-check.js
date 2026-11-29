@@ -4,16 +4,20 @@
 // back as cards — accepting one that needs a new relation grows the
 // ontology additively through the guard and records the question. Model
 // mocked.
-// Usage: serve public/ first, then: node test/probe-check.js [baseUrl]
+// Usage: node test/probe-check.js (it starts the server: test/lib/app.js)
 const path = require('path');
 const puppeteer = require('puppeteer-core');
 const G = require('./lib/graphs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const fs = require('fs');
+
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
 
 (async () => {
+  const app = await startApp({ shape: 'anthropic' });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -26,7 +30,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     const orig = window.fetch.bind(window);
     window.__calls = []; window.__script = [];
     window.fetch = (url, opts) => {
-      if (String(url).includes('api.anthropic.com')) {
+      if (String(url).endsWith('api/llm')) {
         const body = JSON.parse(opts.body);
         window.__calls.push({ system: body.system, user: body.messages[0].content });
         const reply = window.__script[0];
@@ -42,7 +46,6 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   await page.evaluate(() => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
-    localStorage.setItem('loretile-llm-config', '{:preset :anthropic :shape :anthropic :url "https://api.anthropic.com/v1/messages" :model "test" :key "sk-test"}');
   });
   await page.reload({ waitUntil: 'networkidle0' }); await sleep(400);
 
@@ -81,11 +84,21 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   check(/новая связь/.test(await page.$$eval('.card-cq-draft', (es) => es.map((e) => e.textContent).join(' '))), 'the one needing a new relation says so');
   check(/дублирует «правило» → оставить правило/.test(await text('.chat .msgs')), 'the pitfalls are reported in prose, nothing changed by itself');
 
-  // accept both: the existing relation's question is recorded; the new relation joins first
-  for (let i = 0; i < 2; i++) { await page.click('.card-cq-draft .cq-draft-accept'); await sleep(300); }
-  const log = await page.evaluate(() => loretileLog());
-  const logs = await page.evaluate(() => loretileLogs());
-  check((log.match(/:is :cq/g) || []).length === 2, 'two questions recorded');
+  // accept both, ONE click each: the existing relation's question is recorded;
+  // the new relation joins first, then its question — not on a second click
+  let clicks = 0;
+  for (const n of [2, 1]) {
+    await page.evaluate(() => document.querySelector('.card-cq-draft .cq-draft-accept').click());
+    clicks++;
+    await page.waitForFunction((n) => document.querySelectorAll('.card-cq-draft').length < n, { timeout: 15000 }, n).catch(() => null);
+  }
+  check(clicks === 2 && !(await page.$('.card-cq-draft')), 'one click accepts each question, the one with a new relation too');
+  // every graph's log, as the server holds it (in backend mode the page keeps none)
+  const allLogs = async () => (await Promise.all(
+    (await (await fetch(BASE + 'api/graphs')).text()).match(/:id "[^"]+"/g).map((m) => app.events(m.slice(5, -1))))).join('\n');
+  let log = '';
+  for (let i = 0; i < 50 && (log.match(/:is :cq/g) || []).length < 2; i++) { await sleep(200); log = await page.evaluate(async () => await loretileLog()); }
+  const logs = await allLogs();  check((log.match(/:is :cq/g) || []).length === 2, 'two questions recorded');
   // the vocabulary lives in the ontology graph (an edge there), the bound graph takes the copy
   check(/:edge-set "process" :due-by "rule"/.test(logs) && /:id :due-by/.test(log), 'the new relation joined the ontology');
   check((logs.match(/:edge-set "process" :runs-in "system"/g) || []).length === 1, 'the existing one was not added again');
@@ -97,6 +110,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
 
   await page.screenshot({ path: 'test/shot-probe.png' });
   await browser.close();
+  await app.stop();
   console.log(failures ? `\n${failures} FAILED` : '\nALL PASSED');
   process.exit(failures ? 1 : 0);
 })();

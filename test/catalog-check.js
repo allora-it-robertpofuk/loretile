@@ -2,11 +2,11 @@
 // catalog the learner's. Checks the switch, search over courses AND their
 // topics, per-course progress derived from the attempt log, run history on
 // the card, and that the palette groups the two session kinds apart.
-// Usage: serve public/ first, then: node test/catalog-check.js [baseUrl]
+// Usage: node test/catalog-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
 const G = require('./lib/graphs');
 const fs = require('fs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -20,6 +20,8 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/sql.ru.edn', 'utf8')
 }
 
 (async () => {
+  const app = await startApp({ demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -34,12 +36,11 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/sql.ru.edn', 'utf8')
     localStorage.setItem('loretile-tour-done', '1');
     localStorage.setItem('loretile-chat-tour-done', '1');
     localStorage.setItem('loretile-learn-tour-done', '1');
-    localStorage.setItem('loretile-llm-config', '{:preset :anthropic :shape :anthropic :url "http://localhost:1/none" :model "test" :key "sk-test"}');
   });
   await page.reload({ waitUntil: 'networkidle0' });
   await sleep(300);
   await page.click('.load-demo');
-  await sleep(2200);
+  await app.loaded(page); await sleep(800);
   // each demo is its OWN graph: the map shows one at a time, the catalog spans all
   const sqlNodes = await page.evaluate(() => document.querySelectorAll('.node').length);
   for (const name of ['Информационная', 'виноградар']) {
@@ -47,7 +48,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/sql.ru.edn', 'utf8')
     await page.click('.graphs-page .add-demo');
     await sleep(300);
     await page.evaluate((n) => [...document.querySelectorAll('.modal .demo-row')].find((b) => b.textContent.includes(n)).click(), name);
-    await sleep(2200);
+    await app.loaded(page); await sleep(800);
   }
   const lastNodes = await page.evaluate(() => document.querySelectorAll('.node').length);
   check(lastNodes > 10 && lastNodes < sqlNodes + 10,
@@ -205,6 +206,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/sql.ru.edn', 'utf8')
   check(/Нет такой страницы: #\/catalog/.test(await page.$eval('div.error', (e) => e.textContent).catch(() => '')),
     'an unknown address says there is no such page');
   await browser.close();
+  await app.stop();
   console.log(failures ? 'CATALOG CHECK FAILED' : 'CATALOG CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

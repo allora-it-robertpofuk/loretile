@@ -1,11 +1,15 @@
 # Every push to master becomes a release 0.{commits from root}.{tags on this
-# commit}: the commit is tagged first, then built and gated like
-# release.yml, and both bundles are attached as tar.gz. The image with the
-# server (Dockerfile) goes to ghcr.io as :<version> and :latest.
+# commit}: the commit is tagged first, then gated (make test smoke) and the
+# image — the app with its server (Dockerfile), the one thing released — goes
+# to ghcr.io as :<version> and :latest. The GitHub release names it.
+# A pull request to master runs the same gates and builds the image, but
+# tags, pushes and releases nothing.
 name: Build release
 
 on:
   push:
+    branches: [master]
+  pull_request:
     branches: [master]
   workflow_dispatch:
 
@@ -14,8 +18,9 @@ permissions:
   packages: write
 
 concurrency:
-  group: build-release
-  cancel-in-progress: false
+  # releases one after another; a pull request only against its own newer runs
+  group: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || 'build-release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   release:
@@ -32,6 +37,9 @@ jobs:
       - name: Version and tag
         id: v
         run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            echo "version=pr-${{ github.event.number }}" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           commits=$(git rev-list --count HEAD)
           tags=$(git tag --points-at HEAD | wc -l)
           version="0.${commits}.${tags}"
@@ -54,27 +62,22 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: ~/.m2/repository
-          key: m2-${{ hashFiles('shadow-cljs.edn') }}
+          key: m2-${{ hashFiles('shadow-cljs.edn', 'server/deps.edn') }}
+
+      # the smoke boots the bundle behind the server (Clojure CLI)
+      - name: Clojure CLI
+        run: |
+          curl -sfLO https://github.com/clojure/brew-install/releases/download/1.12.6.1673/linux-install.sh
+          chmod +x linux-install.sh && sudo ./linux-install.sh
 
       - run: npm ci
 
       - name: Test, build, smoke
-        run: make test smoke dist dist-enterprise smoke-enterprise VERSION=${{ steps.v.outputs.version }}
+        run: make test smoke VERSION=${{ steps.v.outputs.version }}
 
-      - name: Package tar.gz
-        working-directory: dist
-        env:
-          V: ${{ steps.v.outputs.version }}
-        run: |
-          tar -czf "loretile-app-$V.tar.gz" "loretile-app-$V"
-          tar -czf "loretile-app-$V-enterprise.tar.gz" "loretile-app-$V-enterprise"
-
-      # the image never blocks the release (2026-11-20: the first push was
-      # «denied» by the registry — a package permission on GitHub, not the
-      # build); a failed image shows as a warning on the run
+      # the image IS the release: a push that fails fails the build (and drops its tag)
       - name: Log in to ghcr.io
-        id: ghcr
-        continue-on-error: true
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
@@ -82,26 +85,28 @@ jobs:
           password: ${{ github.token }}
 
       - name: Image
-        if: steps.ghcr.outcome == 'success'
-        continue-on-error: true
         env:
           V: ${{ steps.v.outputs.version }}
         run: |
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker build --build-arg VERSION="$V" -t "$image:$V" -t "$image:latest" .
-          docker push "$image:$V" && docker push "$image:latest" || {
-            echo "::warning::the image was not pushed to ghcr.io — check the package's Actions access (Settings of the ghcr package)"; exit 1; }
+          if [ "${{ github.event_name }}" != pull_request ]; then
+            docker push "$image:$V"
+            docker push "$image:latest"
+          fi
 
       - name: Release
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           V: ${{ steps.v.outputs.version }}
         run: |
-          gh release create "$V" --verify-tag --title "Loretile $V" --generate-notes \
-            "dist/loretile-app-$V.tar.gz" "dist/loretile-app-$V-enterprise.tar.gz"
+          printf 'Image: `ghcr.io/%s:%s`\n\n    docker run -p 8080:8080 -v loretile:/var/lib/loretile -e LORETILE_CONFIG=file:///… ghcr.io/%s:%s\n' \
+            "${GITHUB_REPOSITORY,,}" "$V" "${GITHUB_REPOSITORY,,}" "$V" > notes.md
+          gh release create "$V" --verify-tag --title "Loretile $V" --notes-file notes.md --generate-notes
 
       - name: Drop the tag of a failed build
-        if: failure() && steps.v.outputs.version != ''
+        if: failure() && github.event_name != 'pull_request' && steps.v.outputs.version != ''
         env:
           GH_TOKEN: ${{ github.token }}
           V: ${{ steps.v.outputs.version }}

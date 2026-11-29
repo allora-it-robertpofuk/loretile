@@ -2,14 +2,16 @@
 // that reverses this session's last edit of the open graph, Ctrl+Shift+Z (or
 // Ctrl+Y) reverses the undo; inside a text field the browser's own text undo
 // stays; the palette offers both.
-// Usage: serve public/ first, then: node test/undo-check.js [baseUrl]
+// Usage: node test/undo-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
 
 (async () => {
+  const app = await startApp();
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -90,6 +92,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     && (final.match(/:ev\/type :change/g) || []).length === 9, 'the log only grew — no edit was erased');
 
   await browser.close();
+  await app.stop();
   console.log(failures ? 'UNDO CHECK FAILED' : 'UNDO CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

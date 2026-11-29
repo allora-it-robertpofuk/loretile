@@ -46,10 +46,14 @@ const fail = (m) => { console.error('SERVER CHECK FAILED: ' + m); process.exitCo
   }).listen(GW);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loretile-server-'));
+  // the event store and the projection: one SQLite file, read here with Python's sqlite3
+  const DB = path.join(dir, 'loretile.sqlite3');
+  const sql = (q) => JSON.parse(execFileSync('python3', ['-c',
+    'import json,sqlite3,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchall(); c.commit(); print(json.dumps(r))', DB, q]).toString());
   fs.writeFileSync(path.join(dir, 'token.clj'),
     '(def n (atom 0))\n(fn [] {:token (str "tok-" (swap! n inc)) :expires-in-ms 600000})\n');
   fs.writeFileSync(path.join(dir, 'config.edn'),
-    `{:server {:port ${PORT}} :llm {:url "http://127.0.0.1:${GW}/v1/chat" :model "from-file"` +
+    `{:server {:port ${PORT}} :app {:demos false} :llm {:url "http://127.0.0.1:${GW}/v1/chat" :model "from-file"` +
     ` :token-provider-file "${path.join(dir, 'token.clj')}"}}`);
 
   // the classpath is relative to server/ (src, ../src), so java runs there
@@ -62,7 +66,7 @@ const fail = (m) => { console.error('SERVER CHECK FAILED: ' + m); process.exitCo
     const p = java(['clojure.main', '-m', 'loretile.server.main'], {
       env: { ...process.env, LORETILE_CONFIG: 'file://' + path.join(dir, 'config.edn'),
              LLM_MODEL: 'from-env', SERVER_PUBLIC_DIR: path.join(ROOT, 'public'),
-             GRAPHS_URL: 'file://' + path.join(dir, 'graphs'),
+             GRAPHS_URL: 'sqlite://' + DB,
              LLM_EMBED_URL: `http://127.0.0.1:${GW}/v1/embeddings`, LLM_EMBED_MODEL: 'fake-emb',
              LLM_EMBED_DAILY_TOKENS: String(CAP) },
       stdio: ['ignore', 'inherit', 'pipe'],
@@ -98,10 +102,8 @@ const fail = (m) => { console.error('SERVER CHECK FAILED: ' + m); process.exitCo
     const s = await page.evaluate(() => ({
       text: document.querySelector('.settings-page').innerText,
       keyInputs: document.querySelectorAll('.settings-page input[type=password]').length,
-      mergeUrl: !!document.querySelector('.merge-url'),
     }));
     if (s.keyInputs) fail('the key field is rendered in backend mode');
-    if (s.mergeUrl) fail('the bucket field is rendered in backend mode');
     if (!s.text.includes('from-env')) fail('the settings do not name the model');
 
     const reply = await page.evaluate(() =>
@@ -135,7 +137,7 @@ const fail = (m) => { console.error('SERVER CHECK FAILED: ' + m); process.exitCo
     if (!/:id "g-1"/.test(r.text) || !/:title "Магазин"/.test(r.text) || !/:events 3/.test(r.text)) fail('the list names the graph, its title and size: ' + r.text);
     r = await api('/..%2Fetc');
     if (r.status !== 400 && r.status !== 404) fail('a bad graph id is refused: ' + r.status);
-    if (!fs.existsSync(path.join(dir, 'graphs', 'g-1', '000000000002.edn'))) fail('batches are files on disk');
+    if (JSON.stringify(sql("SELECT batch FROM events WHERE graph='g-1' ORDER BY batch")) !== '[[1],[2]]') fail('batches are rows of the events table');
 
     // --- the projection: a demo log judged, projected, read back ---------------------
     const get = (p, headers) => fetch(`http://localhost:${PORT}/api/graphs${p}`, { headers })
@@ -170,7 +172,7 @@ const fail = (m) => { console.error('SERVER CHECK FAILED: ' + m); process.exitCo
     const ev2 = (id, ops) => `{:ev/id "${id}" :ev/ns "sql" :ev/actor "a" :ev/ts 9 :ev/type :change :ops ${ops}}`;
     r = await post('sql', `{:after 1 :events [${ev2('x-ok', `[[:node-set "${from}" {:title "Пропадёт"}]]`)} ${ev2('x-cycle', `[[:edge-set "${to}" :requires "${from}" {}]]`)}]}`);
     if (r.status !== 422 || !r.text.includes(':error') || !r.text.includes('"x-cycle"')) fail('a cycle is refused with 422 naming the event: ' + r.status + ' ' + r.text);
-    if (fs.existsSync(path.join(dir, 'graphs', 'sql', '000000000002.edn'))) fail('a refused batch writes no file');
+    if (sql("SELECT batch FROM events WHERE graph='sql' AND batch=2").length) fail('a refused batch stores no events');
     if ((await get('/sql/structure')).etag !== `"${nDemo}"`) fail('a refused batch moves no head');
     r = await get('/sql/search?q=' + encodeURIComponent('Пропадёт'));
     if (JSON.parse(r.text).some((h) => h[2] === 'Пропадёт')) fail('a refused batch projects nothing: ' + r.text);
@@ -223,10 +225,11 @@ const fail = (m) => { console.error('SERVER CHECK FAILED: ' + m); process.exitCo
     if (st.etag !== `"${nDemo + 1}"` || st.text !== before) fail('after a restart the same head and structure: ' + st.etag);
     if (/rebuilt/.test(log)) fail('a restart rebuilds nothing: ' + log);
     server.kill(); await new Promise((ok) => server.once('exit', ok));
-    for (const f of fs.readdirSync(path.join(dir, 'graphs')).filter((f) => f.startsWith('projection.sqlite3'))) fs.unlinkSync(path.join(dir, 'graphs', f));
+    // the projection lost (its head gone), the events kept: rebuilt from them
+    sql("DELETE FROM heads");
     log = ''; server = start(); await healthy();
     st = await get('/sql/structure');
-    if (st.etag !== `"${nDemo + 1}"` || st.text !== before || !/projection of sql rebuilt/.test(log)) fail('a lost projection is rebuilt from the batches: ' + st.etag + ' ' + log);
+    if (st.etag !== `"${nDemo + 1}"` || st.text !== before || !/projection of sql rebuilt/.test(log)) fail('a lost projection is rebuilt from the events: ' + st.etag + ' ' + log);
   } finally {
     await browser.close();
     server.kill();

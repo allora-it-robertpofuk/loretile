@@ -1,10 +1,10 @@
 // The token budget (Ethics «caps day one, fail closed»; review 2026-10-02 #7):
 // every reply capped for every provider; a day's tokens counted from what the
 // provider reports; a call that could cross the budget refused BEFORE it is sent.
-// Usage: make engines; serve public/ on :8291; node test/budget-check.js
+// Usage: make engines; node test/budget-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
 const fs = require('fs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -18,6 +18,8 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
 }
 
 (async () => {
+  const app = await startApp({ demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -31,18 +33,12 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
     window.__calls = [];
     window.fetch = (url, opts) => {
       const u = String(url);
-      if (u.includes('api.anthropic.com')) {
-        window.__calls.push(JSON.parse(opts.body));
-        if (window.__keyStatus) return Promise.resolve(new Response('', { status: window.__keyStatus }));
-        return Promise.resolve(new Response(JSON.stringify({
-          content: [{ type: 'text', text: 'Ответ репетитора.' }], usage: { input_tokens: 600, output_tokens: 50 } }), { status: 200 }));
-      }
-      if (u.includes('x.test')) {
+      if (u.endsWith('api/llm')) {
         window.__calls.push(JSON.parse(opts.body));
         return new Promise((r) => setTimeout(r, window.__delay || 0)).then(() => window.__fail
           ? new Response('', { status: 500 })
           : new Response(JSON.stringify({
-            choices: [{ message: { content: 'Ответ.' } }], usage: { total_tokens: 100 } }), { status: 200 }));
+            content: [{ type: 'text', text: 'Ответ репетитора.' }], usage: { input_tokens: 600, output_tokens: 50 } }), { status: 200 }));
       }
       return orig(url, opts);
     };
@@ -66,12 +62,11 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
   await page.evaluate(() => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
-    localStorage.setItem('loretile-llm-config', '{:preset :anthropic :shape :anthropic :url "https://api.anthropic.com/v1/messages" :model "test" :key "sk-test"}');
     localStorage.setItem('loretile-llm-budget', '100000');
   });
   await page.reload({ waitUntil: 'networkidle0' }); await sleep(400);
   await page.evaluate(() => [...document.querySelectorAll('button.demo-row')].find((b) => /виноград/i.test(b.textContent)).click());
-  await sleep(1500);
+  await app.loaded(page); await sleep(500);
   await page.goto(BASE + '#/learn/vineyard-season', { waitUntil: 'networkidle0' }); await sleep(500);
   await page.click('.learn .start'); await sleep(300);
   let n = 0;
@@ -91,20 +86,10 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
   check(/Дневной лимит токенов исчерпан/.test(await text('.feed')) && /не отправлен/.test(await text('.feed')),
     'and the learner is told why, with the way out');
 
-  // an OpenAI-compatible provider: capped too, its usage counted
-  await page.evaluate(() => {
-    localStorage.setItem('loretile-llm-budget', '100000');
-    localStorage.setItem('loretile-llm-config', '{:preset :custom :shape :openai-compat :url "https://x.test/v1/chat/completions" :model "m" :key "k"}');
-  });
-  await page.reload({ waitUntil: 'networkidle0' }); await sleep(500);
-  await ask('ещё вопрос');
-  const oc = await page.evaluate(() => window.__calls[window.__calls.length - 1]);
-  check(oc && oc.max_tokens === 4096, 'an OpenAI-compatible request carries the reply cap too (it had none)');
-  check(/:tokens 750/.test(await usage()), 'and its reported usage is counted (+100)');
-
   // Settings shows the day and edits the budget
+  await page.evaluate(() => localStorage.setItem('loretile-llm-budget', '100000'));
   await page.goto(BASE + '#/settings', { waitUntil: 'networkidle0' }); await sleep(400);
-  check(/750 из 100000/.test(await text('.budget-usage')) && /запросов: 2/.test(await text('.budget-usage')), 'Settings shows today\'s tokens and requests against the budget');
+  check(/650 из 100000/.test(await text('.budget-usage')) && /запросов: 1/.test(await text('.budget-usage')), 'Settings shows today\'s tokens and requests against the budget');
   await page.$eval('.budget-input', (e) => { e.value = ''; });
   await page.type('.budget-input', '250000');
   await sleep(200);
@@ -149,7 +134,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
     return Promise.all([one(), one()]).finally(() => { window.__delay = 0; });
   });
   check(both[0] === 'sent' && /исчерпан/.test(both[1]) && (await calls()) === before + 1, 'two concurrent calls that together could cross the budget are not both admitted');
-  check(/:tokens 100\b/.test(await usage()), 'and the reservation is trued up to the reply\'s real usage');
+  check(/:tokens 650\b/.test(await usage()), 'and the reservation is trued up to the reply\'s real usage');
 
   // a call that was sent and failed still counts its prompt (3 characters per token)
   await setLS('loretile-llm-budget', '100000');
@@ -157,31 +142,11 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
   const failed = await chat();
   await page.evaluate(() => { window.__fail = false; });
   const prompt = Math.ceil(('система' + 'вопрос').length / 3);
-  check(failed !== 'sent' && new RegExp(':tokens ' + (100 + prompt) + '\\b').test(await usage()) && /:calls 2/.test(await usage()),
+  check(failed !== 'sent' && new RegExp(':tokens ' + (650 + prompt) + '\\b').test(await usage()) && /:calls 2/.test(await usage()),
     'a failed call is counted (its prompt estimate)');
 
-  // --- key onboarding: where to get one, what it costs, does it work ----------
-  // removed, not blanked: a blank usage record is unreadable and fails closed (as it should)
-  await page.evaluate(() => { for (const k of ['loretile-llm-budget', 'loretile-llm-usage', 'loretile-llm-config']) localStorage.removeItem(k); });
-  await page.goto(BASE + '#/settings', { waitUntil: 'networkidle0' }); await page.reload({ waitUntil: 'networkidle0' }); await sleep(400);
-  check(/platform\.claude\.com\/settings\/keys/.test(await page.$eval('.key-help a', (a) => a.href).catch(() => '')) && /Платите вы/.test(await text('.key-cost')),
-    'settings say where to get a key and who pays');
-  check(await page.$eval('.key-check', (b) => b.disabled), 'nothing to check without a key');
-  await page.type('.chat-setup input[type=password]', 'sk-test-key');
-  await page.evaluate(() => { window.__calls = []; window.__keyStatus = 0; });
-  await page.click('.key-check');
-  for (let i = 0; i < 30 && !(await page.$('.key-status.ok, .key-status.bad')); i++) await sleep(100);
-  const sent = await page.evaluate(() => window.__calls[0] || {});
-  check(/Ключ работает/.test(await text('.key-status.ok')) && sent.max_tokens === 5, 'the check is one tiny real call, and says the key works');
-  check(/:calls 1/.test(await usage()), 'and it counts against today\'s budget like any call');
-  const cfgNow = await page.evaluate(() => localStorage.getItem('loretile-llm-config') || '');
-  check(/sk-test-key/.test(cfgNow), 'checking saves the key');
-  await page.evaluate(() => { window.__keyStatus = 401; });
-  await page.click('.key-check');
-  for (let i = 0; i < 30 && !(await page.$('.key-status.bad')); i++) await sleep(100);
-  check(/не принял ключ/.test(await text('.key-status.bad')), 'a rejected key is named as such, in plain words');
-
   await browser.close();
+  await app.stop();
   console.log(failures ? 'BUDGET CHECK FAILED' : 'BUDGET CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

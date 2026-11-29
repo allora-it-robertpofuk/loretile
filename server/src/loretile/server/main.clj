@@ -5,9 +5,8 @@
 
      GET  /api/health
      POST /api/llm                → [:llm :url] with the gateway token
-     POST /api/embed              → [:llm :embed-url] with the gateway token
-     GET  /api/merges/?prefix=…   → the merge bucket listed as S3 XML
-     GET  /api/merges/<key>       → one merge file
+     POST /api/embed              → [:llm :embed-url] with the gateway token, else
+                                    the local model (loretile.server.embed)
      GET  /api/graphs             → every server-kept graph (EDN)
      GET  /api/graphs/<id>?after=n[&since=k][&format=json] → {:seq :events} after batch n (0: all); json: tagged like IndexedDB;
           since (an event count): + :rows, what the projection changed after it
@@ -17,6 +16,8 @@
      GET  /api/changesets/<id> → {:id :graph :title :source :text}
      GET  /api/graphs/<id>/view?course=&pin= | ?valid=&recorded= → the graph folded from a filtered log
           (a pinned learner's, the past view) in /rows' shape, + cut, newest, changes
+     DELETE /api/graphs/<id>      → the graph gone for good (409 while it is another's ontology);
+                                    afterwards every request for it answers 410
      POST /api/graphs/<id>/events → judge + store {:events [...] :after n};
                                     answers {:seq :stored :events :head} (what
                                     it lacked), or 422 {:error … :event id}
@@ -32,10 +33,11 @@
             [clojure.edn :as edn]
             [clojure.string :as str]
             [loretile.server.config :as config]
+            [loretile.server.demos :as demos]
+            [loretile.server.embed :as embed]
             [loretile.server.embedder :as embedder]
             [loretile.server.graphs :as graphs]
             [loretile.server.log :refer [log]]
-            [loretile.server.s3 :as s3]
             [loretile.server.token :as token])
   (:import (com.sun.net.httpserver HttpExchange HttpHandler HttpServer)
            (java.io File)
@@ -77,11 +79,12 @@
 (defn browser-config
   "What the browser may know: no gateway url, no token."
   [cfg]
-  (let [{:keys [shape model max-output embed-url embed-model]} (:llm cfg)]
-    (cond-> {:shape shape :model model :merges? (boolean (get-in cfg [:merges :url]))
+  (let [{:keys [shape model max-output]} (:llm cfg)
+        em (embedder/model cfg)]
+    (cond-> {:shape shape :model model
              :graphs? (boolean (get-in cfg [:graphs :url]))}
       max-output (assoc :max-output max-output)
-      (and embed-url embed-model) (assoc :embed-model embed-model))))
+      em (assoc :embed-model em))))
 
 (defn index-html [^String html cfg]
   (str/replace-first
@@ -139,39 +142,24 @@
                (.orElse (.firstValue (.headers r) "content-type") "application/json")
                (.body r))))))
 
-;; --- merge files --------------------------------------------------------------------
+;; --- embeddings: the gateway's model, else the local one ---------------------------
 
-(defn- listing-xml [keys]
-  (str "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>"
-       (apply str (for [k keys] (str "<Contents><Key>" (html-attr k) "</Key></Contents>")))
-       "</ListBucketResult>"))
+(defn- embed! [^HttpExchange ex]
+  (let [cfg @config/current]
+    (cond
+      (not= "POST" (.getRequestMethod ex)) (send-text! ex 405 "Method not allowed")
+      (seq (get-in cfg [:llm :embed-url])) (proxy! ex :embed-url)
+      (embed/available? cfg)
+      (send! ex 200 "application/json"
+             (embed/write-response (embed/openai-response (embed/read-request (.getRequestBody ex)))))
+      :else (send-text! ex 404 "no embedding model: set llm.embed-url or run `make model`"))))
+
+;; --- query strings ---------------------------------------------------------------------
 
 (defn- query-param [^HttpExchange ex k]
   (some (fn [kv] (let [[a ^String b] (str/split kv #"=" 2)]
                    (when (= a k) (URLDecoder/decode (or b "") StandardCharsets/UTF_8))))
         (some-> (.getRawQuery (.getRequestURI ex)) (str/split #"&"))))
-
-(defn- merges! [^HttpExchange ex]
-  (let [u (config/get-in-config [:merges :url])
-        aws (config/get-in-config [:aws])
-        rel (subs (URLDecoder/decode (.getRawPath (.getRequestURI ex)) StandardCharsets/UTF_8)
-                  (count "/api/merges/"))]
-    (if-not u
-      (send-text! ex 404 "merges url is not configured")
-      (let [{:keys [bucket key]} (s3/parse-url u)
-            strip #(subs % (count (s3/join-key key "")))]
-        (cond
-          (not= "GET" (.getRequestMethod ex)) (send-text! ex 405 "Method not allowed")
-          (str/blank? rel)
-          (let [prefix (or (query-param ex "prefix") "")]
-            (if-not (str/starts-with? prefix "merges/")
-              (send-text! ex 400 "prefix must start with merges/")
-              (send! ex 200 "application/xml"
-                     (.getBytes ^String (listing-xml (map strip (s3/list-keys aws bucket (s3/join-key key prefix))))
-                                StandardCharsets/UTF_8))))
-          (not (str/starts-with? rel "merges/")) (send-text! ex 404 "Not found")
-          :else (send! ex 200 "application/edn; charset=utf-8"
-                       (:bytes (s3/get-object aws bucket (s3/join-key key rel) nil))))))))
 
 ;; --- graphs kept by the server (loretile.server.graphs) -----------------------------
 
@@ -219,6 +207,10 @@
       (nil? gid) (send-text! ex 404 "Not found")
       (str/blank? gid) (if (= "GET" method) (send-edn! ex 200 (graphs/list-graphs)) (send-text! ex 405 "Method not allowed"))
       (not (graphs/valid-id? gid)) (send-text! ex 400 "bad graph id")
+      ;; a deleted graph stays deleted: no edit brings it back, no read finds it
+      (graphs/deleted? gid) (if (and (nil? tail) (= "DELETE" method))
+                              (send-edn! ex 200 {:deleted gid})
+                              (send-edn! ex 410 {:error (str "graph " gid " was deleted")}))
       (and (nil? tail) (= "GET" method))
       (let [after (some-> (query-param ex "after") parse-long)
             since (some-> (query-param ex "since") parse-long)]
@@ -234,6 +226,8 @@
             (send-edn! ex (if (:error r) 422 200) r))
           (send-text! ex 400 "body must be {:events [...] :after n}")))
       (and tail (not= "events" tail) (= "GET" method)) (graph-read! ex gid tail node-id)
+      (and (nil? tail) (= "DELETE" method))
+      (let [r (graphs/delete! gid)] (send-edn! ex (or (:status r) 200) r))
       :else (send-text! ex 405 "Method not allowed"))))
 
 ;; --- routes ---------------------------------------------------------------------------
@@ -270,8 +264,7 @@
     (cond
       (= path "/api/health") (send-text! ex 200 "ok")
       (= path "/api/llm") (proxy! ex :url)
-      (= path "/api/embed") (proxy! ex :embed-url)
-      (str/starts-with? path "/api/merges/") (merges! ex)
+      (= path "/api/embed") (embed! ex)
       (or (= path "/api/changesets") (str/starts-with? path "/api/changesets/")) (changesets-api! ex)
       (or (= path "/api/graphs") (str/starts-with? path "/api/graphs/")) (graphs-api! ex)
       (str/starts-with? path "/api/") (send-text! ex 404 "Not found")
@@ -301,5 +294,7 @@
          (log "cannot load config:" (ex-message e))
          (System/exit 1)))
   (config/start-reloading!)
-  (when (graphs/configured?) (embedder/start! graphs/db))
+  (when (graphs/configured?)
+    (demos/seed!)
+    (embedder/start! graphs/db))
   (start!))

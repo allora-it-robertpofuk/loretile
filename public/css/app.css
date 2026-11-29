@@ -681,20 +681,19 @@ select.node-type { margin-bottom: 8px; }
 .split-piece { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 3px 0; font-size: 13px; }
 .split-piece .split-to { margin-left: auto; }
 .error-inline { color: var(--danger, #d03b3b); font-size: 13px; }
-/* merge files (loretile.merge): a proposed link is dashed like a ghost topic;
+/* cards waiting on the map: a proposed link is dashed like a ghost topic;
    a topic with an edit or removal waiting on its card wears a dashed ring */
 .edge-ghost { stroke: var(--accent); stroke-dasharray: 5 4; opacity: .55; }
 .node.pending-edit .pending-ring, .node.pending-other .pending-ring { stroke: var(--stale); }
 .node.pending-remove .pending-ring { stroke: #b3402e; }
-.merge-badge { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 16px;
+.changeset-badge { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 16px;
   background: var(--accent); color: var(--bg); border: 1px solid var(--accent); font-size: 13px; font-weight: 600; cursor: pointer; }
-.merge-badge .ico { width: 16px; height: 16px; }
-.drawer .merge-row .ico { opacity: .45; }
+.changeset-badge .ico { width: 16px; height: 16px; }
+.drawer .changeset-row .ico { opacity: .45; }
 .card-change.chg-remove { border-left-color: #b3402e; }
 .card-change .chg-line { margin: 4px 0; font-size: 13px; }
 .card-change .chg-line s { color: var(--muted); }
 .card-change .chg-line ins { text-decoration: none; font-weight: 600; }
-.merge-url { width: 100%; max-width: 480px; }
 
 /* the graph as it stood (store/as-of): a clock in the map tools, a popover
    with two native datetime inputs; while set, the app wears .past and every

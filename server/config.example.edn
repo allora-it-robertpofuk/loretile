@@ -1,5 +1,5 @@
 ;; Loretile server config. Point LORETILE_CONFIG at it (file:///etc/loretile.edn
-;; or s3://bucket/loretile.edn); it is re-read every :config :reload-ms.
+;; or a plain path); it is re-read every :config :reload-ms.
 ;; Every key can be set from the environment instead: the path joined with _,
 ;; upper-cased — [:llm :token-ttl-ms] is LLM_TOKEN_TTL_MS. Environment wins.
 {:server {:port 8080                      ; read at start only
@@ -28,23 +28,15 @@
        :auth-header "Authorization"
        :auth-prefix "Bearer "}
 
- ;; merge files: merges/{graph-id}/*.edn under this bucket and prefix
- :merges {:url "s3://loretile-merges"}
+ ;; concept vectors without :llm :embed-url: the server's local model, from
+ ;; <public-dir>/models/<id>/ (`make model`; the image has it).
+ ;; "" turns it off — then concept search stays lexical
+ :embed {:local-model "Xenova/paraphrase-multilingual-MiniLM-L12-v2"}
+
  ;; changesets (wiki/Changesets.md): text that changes a graph, POSTed to
  ;; /api/changesets with this token as a Bearer; absent → posting is off
  ;; :changesets {:token "…"}                     ; env: CHANGESETS_TOKEN
 
- ;; graphs kept by the server (local-first: browsers sync their event logs
- ;; here): {graph-id}/{seq}.edn — one object per stored batch. A directory
- ;; (file:///var/lib/loretile/graphs) or a bucket and prefix (s3://…/graphs)
- :graphs {:url "file:///var/lib/loretile/graphs"
-          ;; the projection (SQLite, rebuilt from the batches when lost);
-          ;; default: projection.sqlite3 in the graphs dir, or the temp dir for s3://
-          ;; :projection "/var/lib/loretile/projection.sqlite3"
-          }
-
- ;; S3 client for the config file and the merges (credentials: the AWS
- ;; default chain — IAM role, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY…)
- :aws {:region "eu-central-1"
-       ;; :endpoint "https://storage.yandexcloud.net"   ; any S3-compatible store
-       }}
+ ;; graphs kept by the server: the event store (the truth) and the projection
+ ;; the server judges and answers reads from, in one SQLite file
+ :graphs {:url "sqlite:///var/lib/loretile/loretile.sqlite3"}}

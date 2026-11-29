@@ -15,7 +15,7 @@ if (location.protocol === 'http:' && location.hostname !== 'localhost'
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Loretile</title>
 <meta name="description" content="Loretile — обучение без пробелов: граф знаний из маленьких проверяемых идей и модель того, что вы уже знаете. Learning with no gaps.">
-<link rel="icon" type="image/svg+xml" href="/app/icon.svg">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
 <style>
 /* same tokens as the app (public/css/app.css) and kintale's landing */
 :root {
@@ -134,7 +134,7 @@ footer .ver { font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
-<a class="brand" href="/"><img src="/app/icon.svg" alt="">Loretile</a>
+<a class="brand" href="/"><img src="/icon.svg" alt="">Loretile</a>
 <button id="burger" aria-label="menu" aria-expanded="false" aria-controls="drawer">
   <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
     <path d="M4 7h16M4 12h16M4 17h16"/></svg>
@@ -164,7 +164,7 @@ footer .ver { font-variant-numeric: tabular-nums; }
     </div>
   </div>
   <nav>
-    <a class="app" href="/app/" data-i="cta_app"></a>
+    <a class="app" href="https://github.com/smogstate/loretile#quick-start" data-i="cta_app"></a>
     <a href="#cases" data-i="nav_cases"></a>
     <a href="#what" data-i="nav_what"></a>
     <a href="#how" data-i="nav_how"></a>
@@ -183,7 +183,7 @@ footer .ver { font-variant-numeric: tabular-nums; }
     <h1 class="tagline" data-i="tagline"></h1>
     <p class="sub" data-i="sub"></p>
     <div class="cta">
-      <a class="cta-btn" href="/app/" data-i="cta_app"></a>
+      <a class="cta-btn" href="https://github.com/smogstate/loretile#quick-start" data-i="cta_app"></a>
       <a class="cta-ghost" href="#how" data-i="cta_how"></a>
     </div>
     <div class="mosaic" aria-hidden="true">
@@ -257,11 +257,11 @@ footer .ver { font-variant-numeric: tabular-nums; }
   <footer>
     <div class="fcols">
       <div class="fcol">
-        <div class="fbrand"><img src="/app/icon.svg" alt=""> Loretile</div>
+        <div class="fbrand"><img src="/icon.svg" alt=""> Loretile</div>
         <div data-i="foot"></div>
       </div>
       <div class="fcol">
-        <a href="/app/" data-i="cta_app" style="font-weight:700"></a>
+        <a href="https://github.com/smogstate/loretile#quick-start" data-i="cta_app" style="font-weight:700"></a>
         <a href="#cases" data-i="nav_cases"></a>
         <a href="#what" data-i="nav_what"></a>
         <a href="#how" data-i="nav_how"></a>
@@ -281,9 +281,9 @@ const T = {
 ru: {
   menu_t: "Меню", menu_theme: "Тема", menu_lang: "Язык",
   th_light: "Светлая", th_dark: "Тёмная", th_auto: "Как в системе",
-  cta_app: "Открыть приложение", cta_how: "Как это работает →",
+  cta_app: "Запустить у себя", cta_how: "Как это работает →",
   nav_cases: "Для чего", nav_what: "Что это", nav_how: "Как работает", nav_val: "Принципы", nav_road: "Дорожная карта",
-  pill: "ранний доступ", beta_note: "собрать граф, издать курс и пройти его — всё в браузере",
+  pill: "ранний доступ", beta_note: "собрать граф, издать курс и пройти его — на своём сервере",
   tagline: "Учиться без пробелов",
   sub: "Loretile — платформа обучения на графе знаний: каждая тема — одна маленькая проверяемая идея, а система помнит, что вы уже знаете. Курс о чём угодно становится вашим — и короче.",
   cases_t: "Для чего это",
@@ -334,9 +334,9 @@ ru: {
 de: {
   menu_t: "Menü", menu_theme: "Design", menu_lang: "Sprache",
   th_light: "Hell", th_dark: "Dunkel", th_auto: "Wie das System",
-  cta_app: "App öffnen", cta_how: "So funktioniert es →",
+  cta_app: "Selbst betreiben", cta_how: "So funktioniert es →",
   nav_cases: "Wofür", nav_what: "Was es ist", nav_how: "So funktioniert es", nav_val: "Grundsätze", nav_road: "Fahrplan",
-  pill: "früher Zugang", beta_note: "Graph bauen, Kurs veröffentlichen, ihn absolvieren — alles im Browser",
+  pill: "früher Zugang", beta_note: "Graph bauen, Kurs veröffentlichen, ihn absolvieren — auf dem eigenen Server",
   tagline: "Lernen ohne Lücken",
   sub: "Loretile ist eine Lernplattform auf einem Wissensgraphen: jedes Thema ist eine kleine, prüfbare Idee, und das System merkt sich, was Sie schon können. Ein Kurs über irgendetwas wird zu Ihrem — und kürzer.",
   cases_t: "Wofür es ist",
@@ -387,9 +387,9 @@ de: {
 en: {
   menu_t: "Menu", menu_theme: "Theme", menu_lang: "Language",
   th_light: "Light", th_dark: "Dark", th_auto: "System",
-  cta_app: "Open the app", cta_how: "How it works →",
+  cta_app: "Run it yourself", cta_how: "How it works →",
   nav_cases: "What for", nav_what: "What it is", nav_how: "How it works", nav_val: "Principles", nav_road: "Roadmap",
-  pill: "early access", beta_note: "build the graph, publish a course, take it — all in the browser",
+  pill: "early access", beta_note: "build the graph, publish a course, take it — on your own server",
   tagline: "Learning with no gaps",
   sub: "Loretile is a learning platform built on a knowledge graph: every topic is one small testable idea, and the system remembers what you already know. A course about anything becomes yours — and shorter.",
   cases_t: "What it is for",

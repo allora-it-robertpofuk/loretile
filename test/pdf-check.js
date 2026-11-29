@@ -2,13 +2,13 @@
 // in the intake chat, extraction runs in-browser (pdf.js, lazy import), the
 // page-marked text goes to the (mocked) LLM, evidence shows on concept cards,
 // and a duplicate proposal in the response is dropped by the fold guard.
-// Usage: serve public/, then: node test/pdf-check.js [baseUrl]
+// Usage: node test/pdf-check.js (it starts the server: test/lib/app.js)
 
 const fs = require('fs');
 const path = require('path');
 const puppeteer = require('puppeteer-core');
 const G = require('./lib/graphs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const CHROME = process.env.CHROME_BIN || '/usr/bin/google-chrome';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
@@ -56,6 +56,8 @@ const MOCK_OPS = {
 };
 
 (async () => {
+  const app = await startApp({ shape: 'anthropic' });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: CHROME, headless: 'new',
     args: ['--no-sandbox', '--disable-gpu', '--lang=ru'],
@@ -67,7 +69,7 @@ const MOCK_OPS = {
     const orig = window.fetch.bind(window);
     window.__llmCalls = [];
     window.fetch = (url, opts) => {
-      if (String(url).includes('api.anthropic.com')) {
+      if (String(url).endsWith('api/llm')) {
         window.__llmCalls.push(JSON.parse(opts.body));
         return Promise.resolve(new Response(JSON.stringify({
           content: [{ type: 'text', text: JSON.stringify(mock) }],
@@ -81,17 +83,7 @@ const MOCK_OPS = {
   await page.evaluate(() => { localStorage.clear(); localStorage.setItem('loretile-locale', 'ru'); localStorage.setItem('loretile-tour-done','1'); localStorage.setItem('loretile-chat-tour-done','1'); localStorage.setItem('loretile-learn-tour-done','1'); });
   await page.goto(BASE + '#/chat', { waitUntil: 'networkidle0' });
   await page.reload({ waitUntil: 'networkidle0' });
-  await sleep(200);
-
-  // configure BYOK (anthropic preset)
-  await page.click('.chat-head .pt-model');   // → #/settings
-  await sleep(200);
-  const inputs = await page.$$('.settings-page input');
-  await inputs[2].type('sk-test-123');
-  await page.click('.settings-page button.primary');
-  await sleep(150);
-  await page.goto(BASE + '#/chat', { waitUntil: 'networkidle0' });
-  await sleep(200);
+  await app.loaded(page);
 
   // upload the PDF (hidden input)
   const file = await page.$('.composer input[type=file]');
@@ -106,7 +98,7 @@ const MOCK_OPS = {
   }
   check(/Прочитан «fixture\.pdf»: 2 стр/.test(await page.$eval('.msgs', (e) => e.textContent)),
     'system message reports the read');
-  check(/:node-set "src-[^"]+" \{[^}]*:is :source/.test(await page.evaluate(() => loretileLog())),
+  check(/:node-set "src-[^"]+" \{[^}]*:is :source/.test(await page.evaluate(async () => await loretileLog())),
     'attaching a document adds a source node');
   await page.screenshot({ path: 'test/shot-pdf-attached.png' });
 
@@ -131,7 +123,7 @@ const MOCK_OPS = {
   // accepting a concept proposed from the document grounds it in the source
   await page.click('.cards .card button.primary');
   await sleep(200);
-  const log = await page.evaluate(() => loretileLog());
+  const log = await page.evaluate(async () => await loretileLog());
   check(/:source-id "src-/.test(log), 'accepted concept carries the source id');
   check((await page.$$('.card')).length === 1, 'card resolved after accept');
 
@@ -188,6 +180,8 @@ const MOCK_OPS = {
   await page.screenshot({ path: 'test/shot-pdf-mobile.png' });
 
   await browser.close();
+
+  await app.stop();
   console.log(failures === 0 ? 'PDF CHECK OK' : 'PDF CHECK FAILED: ' + failures);
   process.exit(failures === 0 ? 0 : 1);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(2); });

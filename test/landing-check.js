@@ -11,7 +11,7 @@ const puppeteer = require('puppeteer-core');
 const ROOT = path.join(__dirname, '..', 'landing');
 const server = http.createServer((req, res) => {
   const url = decodeURIComponent(req.url.split('?')[0]);
-  const file = url === '/app/icon.svg' ? path.join(__dirname, '..', 'public', 'icon.svg')
+  const file = url === '/icon.svg' ? path.join(__dirname, '..', 'public', 'icon.svg')
              : path.join(ROOT, url === '/' ? '/index.html' : url);
   fs.readFile(file, (err, data) => {
     if (err) { res.writeHead(404); return res.end('not found'); }
@@ -40,7 +40,7 @@ server.listen(8432, async () => {
     [...document.querySelectorAll('[data-i]')].filter((e) => !e.textContent.trim()).map((e) => e.dataset.i));
   check(empties.length === 0, `every translated node has text${empties.length ? ' — empty: ' + empties.join(', ') : ''}`);
   check(await page.evaluate(() => document.body.innerText.length > 600), 'the page has actual content');
-  check(await page.evaluate(() => !!document.querySelector('.cta a[href="/app/"]')), 'the hero links to the app');
+  check(await page.evaluate(() => !!document.querySelector('.cta a[href="https://github.com/smogstate/loretile#quick-start"]')), 'the hero links to running it yourself');
   check(await page.evaluate(() => (document.getElementById('ver').textContent || '').length > 2), 'shows which build it is');
   await page.screenshot({ path: 'test/shot-landing.png' });
 

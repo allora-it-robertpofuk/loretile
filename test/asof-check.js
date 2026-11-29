@@ -5,9 +5,9 @@
 // absent, a write is refused, and «Now» brings HEAD back. The SQL demo's whole
 // history is one morning (2025-09-02, 08:00–10:35 UTC), so the cut lands
 // inside it; a late event is given a foreign clock to prove the second axis.
-// Usage: serve public/ first, then: node test/asof-check.js [baseUrl]
+// Usage: node test/asof-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp, demoLog } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -17,6 +17,13 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
 const TZ = 'UTC';
 
 (async () => {
+  const app = await startApp();
+  const BASE = app.base;
+  // one demo topic («window») given a foreign clock: made at 09:00, taken in at 10:30
+  const re = /:ev\/ts \d+( :ev\/type :change :ops \[\[:node-set "window" )/;
+  const sql = demoLog('sql.ru');
+  if (!re.test(sql)) throw new Error('the window topic was not found in the demo log');
+  await app.seed('demo', sql.replace(re, ':ev/ts 1756803600000 :ev/recorded 1756809000000$1'));
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'], env: { ...process.env, TZ },
@@ -30,9 +37,8 @@ const TZ = 'UTC';
     ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done'].forEach((k) => localStorage.setItem(k, '1'));
   });
   await page.reload({ waitUntil: 'networkidle0' });
-  await sleep(300);
-  await page.click('.load-demo');
-  await sleep(2500);
+  await app.loaded(page);
+  await sleep(1500);
 
   const nodes = () => page.evaluate(() => document.querySelectorAll('.node:not(.node-ghost)').length);
   const count = (sel) => page.evaluate((s) => document.querySelectorAll(s).length, sel);
@@ -46,16 +52,6 @@ const TZ = 'UTC';
     }, sel, v);
     await sleep(600);
   };
-  // one demo topic («window») given a foreign clock: made at 09:00, taken in at 10:30
-  await page.evaluate(() => {
-    // the log is one pr-str'd vector; an event's keys print in insertion order
-    const log = loretileLog();
-    const re = /:ev\/ts \d+(, :ev\/type :change, :ops \[\[:node-set "window" )/;
-    if (!re.test(log)) throw new Error('the window topic was not found in the demo log');
-    localStorage.setItem('loretile-kg-log', log.replace(re, ':ev/ts 1756803600000, :ev/recorded 1756809000000$1'));
-  });
-  await page.reload({ waitUntil: 'networkidle0' });
-  await sleep(1500);
   const head = await nodes();
   check(head > 10, 'the demo graph at HEAD: ' + head);
   check(await page.$('.rail') !== null, 'the rail is there at HEAD');
@@ -92,7 +88,7 @@ const TZ = 'UTC';
   await sleep(300);
   const banner = await page.$eval('.error', (e) => e.textContent).catch(() => '');
   if (refused === 'refused') check(/прошлое состояние/.test(banner), 'and the banner says so: ' + banner);
-  check(!/q-asof/.test(await page.evaluate(() => loretileLog())), 'nothing landed in the log');
+  check(!/q-asof/.test(await page.evaluate(async () => await loretileLog())), 'nothing landed in the log');
 
   // the second clock: the late event was MADE at 09:00 but KNOWN only at 10:30
   // (the map remounted behind the topic popup, so the popover is closed again)
@@ -114,6 +110,7 @@ const TZ = 'UTC';
   check(await page.$('.app.past') === null, 'and the app is no longer .past');
 
   await browser.close();
+  await app.stop();
   console.log(failures ? `\n${failures} FAILED` : '\nASOF CHECK PASSED');
   process.exit(failures ? 1 : 0);
-})();
+})().catch((e) => { console.error('CHECK CRASHED', e); process.exit(2); });

@@ -1728,15 +1728,15 @@
     (refuse-foreign!)
     (let [{:keys [concept level stem options key]} (:data c)
           id (str "i-" (random-uuid))]
-      (when-not (or (when-not (get-in (store/kg) [:concepts concept])
-                      ;; its topic was discarded since: a question for nothing
-                      (swap! msgs conj {:who :sys :text (t :chat/question-topic-gone)}))
-                    (store/append! (ops/add-item {:id id :primary-concept-id concept :level level :kind :single-choice
-                                                  :locale (store/locale-for-new)
-                                                  :origin (if (store/personal?) :generated :drafted)
-                                                  :spec {:stem stem :options (vec options) :key key}}
-                                                 :active)))
-        (resolve-card! c)))))
+      (if-not (get-in (store/kg) [:concepts concept])
+        ;; its topic was discarded since: a question for nothing
+        (swap! msgs conj {:who :sys :text (t :chat/question-topic-gone)})
+        (store/after! (store/append! (ops/add-item {:id id :primary-concept-id concept :level level :kind :single-choice
+                                                    :locale (store/locale-for-new)
+                                                    :origin (if (store/personal?) :generated :drafted)
+                                                    :spec {:stem stem :options (vec options) :key key}}
+                                                   :active))
+                      #(when-not % (resolve-card! c)))))))
 
 (defn add-build-card!
   "The guided path's next step, kept at the end of the pile until the course exists."
@@ -1796,8 +1796,8 @@
     (store/as-one! #(accept-card! c))))
 
 (defn- accept-card! [{:keys [card data] :as c}]
-  ;; a card from a MERGE FILE (loretile.merge) carries `:ev`, the event to
-  ;; append verbatim — the file's ids and actor are its provenance
+  ;; a card that carries `:ev` has its event made already (a changeset, an
+  ;; edit the chat proposed): appended verbatim, its ids and actor kept
   (let [err
         (case card
           :concept (store/append! (or (:ev c) (ops/accept-node (concept-payload data))))
@@ -1821,10 +1821,9 @@
                                                     :level :apprentice :kind :exercise :locale (store/locale-for-new)
                                                     :origin (if (store/personal?) :generated :drafted) :spec (:spec data)}
                                                    :active))))]
-    ;; the topic's ticked drafts and questions go in with it — backend mode: in
-    ;; the same batch, judged by the server after the topic; here only once the
-    ;; topic is in
-    (when (and (= :concept card) (or @store/remote? (nil? err)))
+    ;; the topic's ticked drafts and questions go in with it, in the same batch,
+    ;; judged by the server after the topic
+    (when (= :concept card)
       (doseq [o (:objects c) :when (:on? o)] (store/append! (or (:ev o) (object-event o))))
       (doseq [q (:questions c) :when (:on? q)] (store/append! (or (:ev q) (question-event q)))))
     (store/after! err
@@ -1872,70 +1871,6 @@
                [concept kind]))))
 
 ;; --- views ------------------------------------------------------------------
-
-(defn config-fields
-  "The BYOK form body — lives in the settings page (kintale: settings hold
-   the key; the chat only points there). Saves in place."
-  []
-  (let [cfg (r/atom (or (llm/config) (assoc (:anthropic llm/presets) :preset :anthropic :key "")))
-        saved (r/atom false)
-        check (r/atom nil)   ; nil | :checking | :ok | {:error …}
-        save! (fn [] (llm/save-config! @cfg) (reset! saved true))
-        check! (fn []
-                 (save!) (reset! check :checking)
-                 (p/then (llm/check-key!)
-                         (fn [r] (reset! check (or r :ok)))))]
-    (fn []
-      [:div.chat-setup
-       [:p.muted (t :chat/byok-note)]
-       ;; a newcomer's three questions: where, what it costs, does it work
-       (when-let [u (:key-url (get llm/presets (:preset @cfg)))]
-         [:p.key-help (t :chat/key-where) " "
-          [:a {:href u :target "_blank" :rel "noopener"} (t :chat/key-get {"{p}" (:label (get llm/presets (:preset @cfg)))})]])
-       [:p.muted.key-cost (t :chat/key-cost)]
-       [:select {:value (name (or (:preset @cfg) :anthropic))
-                 :on-change (fn [e]
-                              (let [k (keyword (.. e -target -value))]
-                                (reset! check nil)
-                                (reset! cfg (assoc (get llm/presets k) :preset k
-                                                   :key (:key @cfg "")))))}
-        (for [[k v] llm/presets] ^{:key k} [:option {:value (name k)} (:label v)])]
-       ;; semi-controlled (CLAUDE.md gotcha): controlled, a busy page dropped
-       ;; keystrokes from the key as it was typed. Keyed by provider, so a
-       ;; switch shows that provider's address and model
-       ^{:key (str "url-" (name (or (:preset @cfg) :anthropic)))}
-       [:input {:placeholder (t :chat/url-label) :default-value (:url @cfg)
-                :on-change #(swap! cfg assoc :url (.. % -target -value))}]
-       ^{:key (str "model-" (name (or (:preset @cfg) :anthropic)))}
-       [:input {:placeholder (t :chat/model-label) :default-value (:model @cfg)
-                :on-change #(swap! cfg assoc :model (.. % -target -value))}]
-       [:input {:placeholder (t :chat/api-key-label) :type "password" :default-value (:key @cfg)
-                :on-change #(do (reset! check nil) (reset! saved false) (swap! cfg assoc :key (.. % -target -value)))}]
-       (when (= :openai-compat (:shape @cfg))
-         [:<>
-          [:p.muted (t :chat/vectors-note)]
-          [:input {:placeholder (t :chat/embed-url-label) :value (or (:embed-url @cfg) "")
-                   :on-change #(swap! cfg assoc :embed-url (.. % -target -value))}]
-          [:input {:placeholder (t :chat/embed-model-label) :value (or (:embed-model @cfg) "")
-                   :on-change #(swap! cfg assoc :embed-model (.. % -target -value))}]])
-       [:div.row
-        [:button.primary {:on-click (fn [_] (save!))} (t :chat/save)]
-        [:button.key-check {:disabled (or (str/blank? (:key @cfg)) (= :checking @check))
-                            :on-click (fn [_] (check!))}
-         (t :chat/key-check)]
-        (when (and @saved (nil? @check)) [:span.muted (t :chat/saved)])]
-       (let [c @check]
-         (cond
-           (= :checking c) [:p.muted.key-status (t :chat/key-checking)]
-           (= :ok c) [:p.key-status.ok (t :chat/key-ok)]
-           (map? c) [:p.key-status.bad
-                     (let [e (:error c) st (:status (ex-data e))]
-                       (cond (#{401 403} st) (t :chat/key-rejected)
-                             (= 404 st) (t :chat/key-not-found)
-                             st (t :chat/key-http {"{s}" st})
-                             ;; the budget refusal speaks for itself
-                             (seq (ex-message e)) (if (= "Failed to fetch" (ex-message e)) (t :chat/key-unreachable) (ex-message e))
-                             :else (t :chat/key-unreachable)))]))])))
 
 ;; --- the ontology interview (wiki/Profiles.md §Competency questions) -------
 ;; Participatory prompting (OntoChat, arXiv 2408.15256): the assistant asks,
@@ -2079,13 +2014,16 @@
       (not (store/append-to? home)) (refuse-foreign!)
       :else
       (when-let [oid (store/new-ontology-graph! (str (t :ui/ontology-of) " " (or (not-empty (:title o)) (store/graph-title home))) p)]
-        (doseq [{:keys [question relation asks-from]} (:accepted o)]
-          (let [inverse? (boolean (and asks-from (contains? (:to relation) asks-from)
-                                       (not (contains? (:from relation) asks-from))))]
-            (store/append! (ops/raise-cq {:id (str "cq-" (random-uuid)) :question question
-                                          :pattern (cond-> {:relation (:id relation)}
-                                                     asks-from (assoc :from-type asks-from)
-                                                     inverse? (assoc :inverse? true))}))))
+        ;; bound once the server has the ontology: before, bind! finds it empty
+        (store/after-all!
+         (vec (for [{:keys [question relation asks-from]} (:accepted o)]
+                (let [inverse? (boolean (and asks-from (contains? (:to relation) asks-from)
+                                             (not (contains? (:from relation) asks-from))))]
+                  (store/append! (ops/raise-cq {:id (str "cq-" (random-uuid)) :question question
+                                                :pattern (cond-> {:relation (:id relation)}
+                                                           asks-from (assoc :from-type asks-from)
+                                                           inverse? (assoc :inverse? true))})))))
+         (fn [_]
         (swap! cards (fn [cs] (vec (remove #(#{:profile-next :cq} (:card %)) cs))))
         (store/switch-graph! home)
         (store/after! (store/bind! home oid) (fn [err]
@@ -2098,7 +2036,7 @@
             (reset! onto nil)
             ;; the answers named real things (people, systems, steps): read them as content
             (when (seq answers)
-              (content-intake! home {:name (t :chat/interview-answers) :text answers} nil))))))))))
+              (content-intake! home {:name (t :chat/interview-answers) :text answers} nil))))))))))))
 
 (defn- rel-label
   "A relation named on a card: the dictionary's word in learning, the
@@ -2337,20 +2275,25 @@
                                   [:edge-set (name f) (:id relation) (name to)
                                    (select-keys relation [:label :inverse :description])])))
         oid (get-in kg [:ontology :graph])
-        err (cond
-              (profile/relation p (:id relation)) nil
-              (:ontology-graph? kg) (store/append! (ops/change (add-ops (fold/vocabulary kg))))
-              (and oid (store/graph-on-device? oid)) (store/add-to-ontology! oid (add-ops p))
-              :else (reset! store/last-error {:error :unknown-relation :detail (:id relation)}))
-        _ (when (map? err) (reset! store/last-error err))
-        rel (when-not err (profile/relation (store/profile) (:id relation)))]
-    (when rel
-      (let [inverse? (boolean (and asks-from (contains? (:to rel) asks-from) (not (contains? (:from rel) asks-from))))]
-        (store/after! (store/append! (ops/raise-cq {:id (str "cq-" (random-uuid)) :question question
-                                                    :pattern (cond-> {:relation (:id rel)}
-                                                               asks-from (assoc :from-type asks-from)
-                                                               inverse? (assoc :inverse? true))}))
-                      #(when (nil? %) (resolve-card! c)))))))
+        ;; the relation's write answers once the server stored it: the
+        ;; question goes only then, onto the vocabulary that now has it
+        written (cond
+                  (profile/relation p (:id relation)) nil
+                  (:ontology-graph? kg) (store/append! (ops/change (add-ops (fold/vocabulary kg))))
+                  (and oid (store/graph-on-device? oid)) (store/add-to-ontology! oid (add-ops p))
+                  :else {:error :unknown-relation :detail (:id relation)})]
+    (store/after!
+     written
+     (fn [err]
+       (if err
+         (reset! store/last-error err)
+         (when-let [rel (profile/relation (store/profile) (:id relation))]
+           (let [inverse? (boolean (and asks-from (contains? (:to rel) asks-from) (not (contains? (:from rel) asks-from))))]
+             (store/after! (store/append! (ops/raise-cq {:id (str "cq-" (random-uuid)) :question question
+                                                         :pattern (cond-> {:relation (:id rel)}
+                                                                    asks-from (assoc :from-type asks-from)
+                                                                    inverse? (assoc :inverse? true))}))
+                           #(when (nil? %) (resolve-card! c))))))))))
 
 (defmulti card-view :card)
 
@@ -2696,8 +2639,8 @@
    [:div.row
     [:button.primary.missing-steps-read {:disabled (or @busy (foreign?)) :on-click #(reread-steps! c)} (t :chat/missing-steps-read)]
     [:button.missing-steps-skip {:on-click #(resolve-card! c)} (t :chat/missing-steps-skip)]]])
-;; --- merge-file cards (loretile.merge): an item of any kind, and a change
-;; to something already in the graph — an edit (version), a removal, or any
+;; --- cards that carry their event: an item of any kind, and a change to
+;; something already in the graph — an edit (version), a removal, or any
 ;; other event, applied verbatim on accept
 
 (defmethod card-view :item [{:keys [data] :as c}]

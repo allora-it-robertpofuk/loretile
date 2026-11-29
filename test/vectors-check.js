@@ -2,10 +2,10 @@
 // an embeddings endpoint configured (mocked) → the course intake embeds the
 // concepts once (batched, cached in localStorage), embeds the goal, and the
 // model sees the nearest concepts, not a dump. Second run re-embeds nothing.
-// Usage: serve public/, then: node test/vectors-check.js [baseUrl]
+// Usage: node test/vectors-check.js (it starts the server: test/lib/app.js)
 
 const puppeteer = require('puppeteer-core');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const CHROME = process.env.CHROME_BIN || '/usr/bin/google-chrome';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
@@ -20,6 +20,9 @@ events.push(ev(71, ':ev/type :change :ops [[:edge-set "group-by" :requires "c1" 
 const SEED = '[' + events.join(' ') + ']';
 
 (async () => {
+  const app = await startApp({ shape: 'openai-compat', embedModel: 'emb' });
+  await app.seed('demo', SEED);
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: CHROME, headless: 'new',
     args: ['--no-sandbox', '--disable-gpu', '--lang=ru'],
@@ -33,14 +36,14 @@ const SEED = '[' + events.join(' ') + ']';
     window.__llmCalls = [];
     window.fetch = (url, opts) => {
       const u = String(url);
-      if (u.endsWith('/embeddings')) {
+      if (u.endsWith('api/embed')) {
         const body = JSON.parse(opts.body);
         window.__embedCalls.push(body.input.length);
         // anything about grouping → [1,0]; everything else → [0,1]
         const data = body.input.map((t, index) => ({ index, embedding: /group|группиров/i.test(t) ? [1, 0] : [0, 1] }));
         return Promise.resolve(new Response(JSON.stringify({ data }), { status: 200 }));
       }
-      if (u.endsWith('/chat/completions')) {
+      if (u.endsWith('api/llm')) {
         window.__llmCalls.push(JSON.parse(opts.body));
         return Promise.resolve(new Response(JSON.stringify({
           choices: [{ message: { content: JSON.stringify({ targets: [{ id: 'group-by', level: 'apprentice', why: 'ok' }], unmatched: [], note: 'ok' }) } }],
@@ -51,16 +54,13 @@ const SEED = '[' + events.join(' ') + ']';
   });
 
   await page.goto(BASE, { waitUntil: 'networkidle0' });
-  await page.evaluate((seed) => {
+  await page.evaluate(() => {
     localStorage.clear();
     localStorage.setItem('loretile-locale', 'ru'); localStorage.setItem('loretile-tour-done','1'); localStorage.setItem('loretile-chat-tour-done','1'); localStorage.setItem('loretile-learn-tour-done','1');
-    localStorage.setItem('loretile-kg-log', seed);
-    localStorage.setItem('loretile-llm-config',
-      '{:preset :custom :shape :openai-compat :url "https://x.test/v1/chat/completions" :model "m" :key "k" :embed-url "https://x.test/v1/embeddings" :embed-model "emb"}');
-  }, SEED);
+  });
   await page.goto(BASE + '#/course/new', { waitUntil: 'networkidle0' });
   await page.reload({ waitUntil: 'networkidle0' });
-  await sleep(300);
+  await app.loaded(page);
 
   await page.type('.course-intake textarea', 'группировка строк');
   await page.click('.course-intake button.primary');
@@ -80,7 +80,7 @@ const SEED = '[' + events.join(' ') + ']';
 
   // reload: nothing re-embedded, only the new goal
   await page.reload({ waitUntil: 'networkidle0' });
-  await sleep(300);
+  await app.loaded(page);
   await page.type('.course-intake textarea', 'ещё раз');
   await page.click('.course-intake button.primary');
   await sleep(500);
@@ -91,23 +91,26 @@ const SEED = '[' + events.join(' ') + ']';
   // content, so neither overwrites the other and switching back costs nothing
   // (keyed by id, «c5» re-embedded on every switch)
   const intake = async (goal) => {
-    await page.reload({ waitUntil: 'networkidle0' }); await sleep(300);
+    await page.reload({ waitUntil: 'networkidle0' }); await app.loaded(page);
     await page.type('.course-intake textarea', goal);
     await page.click('.course-intake button.primary');
     await sleep(500);
     return page.evaluate(() => window.__embedCalls);
   };
-  const SEED2 = SEED.replace(':definition "наполнитель 5"', ':definition "совсем другой текст"');
-  await page.evaluate((x) => localStorage.setItem('loretile-kg-log', x), SEED2);
+  // «c5» says something else, then the old text again: edits on the server
+  const setC5 = (n, text) => fetch(`${BASE}api/graphs/demo/events`, { method: 'POST', headers: { 'content-type': 'application/edn' },
+    body: `{:after 0 :events [{:ev/id "c5-${n}" :ev/ns "demo" :ev/actor "t" :ev/ts ${100 + n} :ev/type :change :ops [[:node-set "c5" {:definition "${text}"}]]}]}` });
+  await setC5(1, 'совсем другой текст');
   const calls3 = await intake('третий');
   check(calls3.join(',') === '1,1', 'a graph whose «c5» says something else embeds only that text, then the goal [' + calls3 + ']');
-  await page.evaluate((x) => localStorage.setItem('loretile-kg-log', x), SEED);
+  await setC5(2, 'наполнитель 5');
   const calls4 = await intake('четвёртый');
   check(calls4.join(',') === '1', 'switching back re-embeds nothing — the first «c5» was never overwritten [' + calls4 + ']');
   const cached2 = await page.evaluate(() => JSON.parse(localStorage.getItem('loretile-vectors') || '{}'));
   check(Object.keys(cached2.vecs || {}).length === 71, 'both texts stay cached (71)');
 
   await browser.close();
+  await app.stop();
   console.log(failures === 0 ? 'VECTORS CHECK OK' : 'VECTORS CHECK FAILED: ' + failures);
   process.exit(failures === 0 ? 0 : 1);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(2); });

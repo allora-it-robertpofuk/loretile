@@ -1,15 +1,17 @@
 // Sessions (kintale shape): the sitting survives a reload, «new
 // conversation» shelves it instead of deleting it, and the palette brings
-// a shelved one back. No LLM needed — an unconfigured key still produces
-// a user bubble plus an error line, which is a conversation.
-// Usage: serve public/ first, then: node test/session-check.js [baseUrl]
+// a shelved one back. No LLM needed — a gateway that never answers still
+// produces a user bubble plus an error line, which is a conversation.
+// Usage: node test/session-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
 
 (async () => {
+  const app = await startApp();
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -20,9 +22,6 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   await page.goto(BASE + '#/chat', { waitUntil: 'networkidle0' });
   await page.evaluate(() => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru'); localStorage.setItem('loretile-tour-done','1'); localStorage.setItem('loretile-chat-tour-done','1'); localStorage.setItem('loretile-learn-tour-done','1');
-    // a key that never answers: the request fails, the failure is a bubble
-    localStorage.setItem('loretile-llm-config',
-      '{:preset :anthropic :shape :anthropic :url "http://localhost:1/none" :model "test" :key "sk-test"}');
   });
   await page.reload({ waitUntil: 'networkidle0' });
   await sleep(300);
@@ -68,6 +67,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   await page.keyboard.press('Escape');
 
   await browser.close();
+  await app.stop();
   console.log(failures ? 'SESSION CHECK FAILED' : 'SESSION CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

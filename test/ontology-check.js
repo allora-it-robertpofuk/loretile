@@ -3,16 +3,20 @@
 // relations that fit two endpoints, the ontology page lists the vocabulary,
 // the learning chrome (course button, hats, questions) is ABSENT, and the
 // markdown export for an agent carries typed relations both ways.
-// Usage: serve public/ first, then: node test/ontology-check.js [baseUrl]
+// Usage: node test/ontology-check.js (it starts the server: test/lib/app.js)
 const path = require('path');
 const puppeteer = require('puppeteer-core');
 const G = require('./lib/graphs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const fs = require('fs');
+
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
 
 (async () => {
+  const app = await startApp({ demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -46,7 +50,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
 
   // a learning graph shows the learning chrome
   await page.click('.load-demo');
-  await sleep(2200);
+  await app.loaded(page);
   check((await railTitles()).includes('Курс'), 'learning graph: the course button is on the rail');
   check(await page.$('.hats') !== null, 'learning graph: the two hats are shown');
 
@@ -55,7 +59,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   await sleep(800);
   check(await nodes() === 0, 'a graph from the ontology opened empty');
   check(await page.$('.error') === null, 'and the file was accepted');
-  const log = await page.evaluate(() => loretileLog());
+  const log = await page.evaluate(async () => await loretileLog());
   check(/:graph-set \{:ontology "o-[^"]+", [^\n]*:ontology-copy/.test(log), 'its log binds the ontology by a copy (a graph property)');
   check(await page.$('.hats') === null, 'no learner hat on a graph with nothing to learn');
 
@@ -65,7 +69,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   await addNode('Бухгалтер', 'role');
   check(await nodes() === 3, 'three typed nodes');
   check(!(await railTitles()).includes('Курс'), 'the course button is absent (never disabled)');
-  check(/:kind :role/.test(await page.evaluate(() => loretileLog())),
+  check(/:kind :role/.test(await page.evaluate(async () => await loretileLog())),
     'the node carries its type');
 
   // link mode: the chooser offers only relations whose types fit
@@ -84,7 +88,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     `role → process offers performs/owns only (${offered.join(', ')})`);
   await page.evaluate(() => [...document.querySelectorAll('.modal .edge-btn')].find((b) => /выполняет/.test(b.textContent)).click());
   await sleep(400);
-  check(/:edge-set "[^"]+" :performs "/.test(await page.evaluate(() => loretileLog())), 'the edge was written in the ontology\'s relation');
+  check(/:edge-set "[^"]+" :performs "/.test(await page.evaluate(async () => await loretileLog())), 'the edge was written in the ontology\'s relation');
 
   // the popup reads the relation back with its inverse label, no questions section
   await (await nodeByTitle(/Выставление/)).click(); await sleep(250);
@@ -114,7 +118,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   const cq = await page.$eval('.cq-row', (e) => e.textContent);
   check(/отвечено 1 из 2/.test(cq), `the question is checked over the graph (${cq})`);
   check(/пробелы: .*Оформление заказа/.test(cq), 'and names the process with no performer as the gap');
-  check(/:node-set "[^"]+" \{[^\n]*:is :cq/.test(await page.evaluate(() => loretileLog())), 'the question is in the log');
+  check(/:node-set "[^"]+" \{[^\n]*:is :cq/.test(await page.evaluate(async () => await loretileLog())), 'the question is in the log');
   const relRows = await page.$$eval('table.onto tr', (rows) => rows.map((r) => r.textContent));
   check(relRows.some((r) => /triggers/.test(r) && /ни один вопрос не требует/.test(r)), 'a relation no question needs is marked');
   check(!relRows.some((r) => /performs/.test(r) && /ни один вопрос не требует/.test(r)), 'the one a question needs is not');
@@ -135,6 +139,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
 
   await page.screenshot({ path: 'test/shot-ontology.png' });
   await browser.close();
+  await app.stop();
   console.log(failures ? `\n${failures} FAILED` : '\nALL PASSED');
   process.exit(failures ? 1 : 0);
 })();

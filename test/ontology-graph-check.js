@@ -5,16 +5,20 @@
 // type); a change made in the ontology graph flows into the bound graph; a
 // fresh ontology must be whole before a graph can use it; the deep link
 // reaches a graph's ontology page.
-// Usage: serve public/ first, then: node test/ontology-graph-check.js [baseUrl]
+// Usage: node test/ontology-graph-check.js (it starts the server: test/lib/app.js)
 const path = require('path');
 const puppeteer = require('puppeteer-core');
 const G = require('./lib/graphs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const fs = require('fs');
+
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
 
 (async () => {
+  const app = await startApp({});
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -48,7 +52,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   await page.reload({ waitUntil: 'networkidle0' });
   await sleep(500);
   const reg = await registry();
-  const log = () => page.evaluate(() => loretileLog());
+  const log = () => page.evaluate(async () => await loretileLog());
   check(/:ontology "ontology"/.test(reg), 'an ontology graph was made from the file (a graph on the types ontology)');
   check(/:ontology "o-/.test(reg), 'and the data graph is bound to it in the registry');
   check(/:ontology-copy/.test(await log()), 'the data graph carries a copy of its ontology, as a graph property');
@@ -239,14 +243,14 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   check(await page.$('.migration') === null && /:node-set "[^"]+" \{:kind :role\}/.test(lm), 'the graph is on the new version; its process node is a role now');
 
   // a relation's ID renamed in the ontology: the graphs using it move their links (2026-11-20)
-  const app = (edn) => page.evaluate((x) => { const r = loretile.store.append_BANG_(cljs.reader.read_string(x)); return r ? cljs.core.pr_str(r) : null; }, edn);
+  const appendEv = (edn) => page.evaluate(async (x) => { const r = await loretile.store.append_BANG_(cljs.reader.read_string(x)); return r ? cljs.core.pr_str(r) : null; }, edn);
   await G.openGraph(page, BASE, /^Онтология: Магазин$/);
-  check(await app('{:ev/type :change :ops [[:edge-set "role" :курирует "role" {:label "курирует"}]]}') === null, 'the ontology gains a relation «курирует»');
+  check(await appendEv('{:ev/type :change :ops [[:edge-set "role" :курирует "role" {:label "курирует"}]]}') === null, 'the ontology gains a relation «курирует»');
   await G.openGraph(page, BASE, /^Магазин$/);
   await page.goto(BASE + '#/', { waitUntil: 'networkidle0' }); await sleep(400);
   await addNode('Кассир', 'role');
   const cashier = await idOf('Кассир');
-  check(await app(`{:ev/type :change :ops [[:edge-set "${pay}" :курирует "${cashier}" {:с "понедельника"}]]}`) === null, 'and the graph using it links two roles with it');
+  check(await appendEv(`{:ev/type :change :ops [[:edge-set "${pay}" :курирует "${cashier}" {:с "понедельника"}]]}`) === null, 'and the graph using it links two roles with it');
   await G.openGraph(page, BASE, /^Онтология: Магазин$/);
   await page.goto(BASE + '#/c/role', { waitUntil: 'networkidle0' }); await sleep(500);
   await page.evaluate(() => {
@@ -359,10 +363,12 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   await page.evaluate(() => [...document.querySelectorAll('.entity-row')].find((e) => /^Черновик$/.test(e.querySelector('.entity-title').textContent)).querySelector('.rename').click());
   await sleep(300);
   check(/Черновик \(переименован\)/.test(await registry()), 'rename changes the title');
-  const nRows = (await G.listRows(page, BASE)).length;
+  // this device's rows: in backend mode a deleted graph stays on the server and is listed under «На сервере»
+  const deviceRows = async () => (await G.listRows(page, BASE), page.$$eval('.entity-row:not(.server-row)', (es) => es.length));
+  const nRows = await deviceRows();
   await page.evaluate(() => [...document.querySelectorAll('.entity-row')].find((e) => /переименован/.test(e.querySelector('.entity-title').textContent)).querySelector('.delete').click());
   await sleep(400);
-  check(!/переименован/.test(await registry()) && (await G.listRows(page, BASE)).length === nRows - 1,
+  check(!/переименован/.test(await registry()) && (await deviceRows()) === nRows - 1,
     'an unused graph is deleted, its row and log gone');
 
   // both are in the command palette too — they open the form
@@ -385,6 +391,8 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     'the palette starts a new empty graph');
 
   await browser.close();
+
+  await app.stop();
   console.log(failures ? 'ONTOLOGY GRAPH CHECK FAILED' : 'ONTOLOGY GRAPH CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

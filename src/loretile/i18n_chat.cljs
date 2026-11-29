@@ -58,19 +58,6 @@
    :chat/dropped-prefix {:ru "Пропущено (дубли/уже отклонённое): "
                           :de "Übersprungen (Duplikate/bereits verworfen): "
                           :en "Skipped (duplicates/already discarded): "}
-   :chat/byok-note {:ru "Нужен ваш собственный ключ к модели. Он хранится только в этом браузере и отправляется только провайдеру."
-                     :de "Sie brauchen einen eigenen Schlüssel für das Modell. Er bleibt nur in diesem Browser und geht nur an den Anbieter."
-                     :en "You need your own key to the model. It stays in this browser and is sent only to the provider."}
-   :chat/url-label {:ru "URL" :de "URL" :en "URL"}
-   :chat/model-label {:ru "Модель" :de "Modell" :en "Model"}
-   :chat/api-key-label {:ru "API-ключ" :de "API-Schlüssel" :en "API key"}
-   :chat/vectors-note {:ru "Векторы тем (поиск по смыслу; пусто = поиск по словам)"
-                        :de "Themenvektoren (Sinnsuche; leer = Wortsuche)"
-                        :en "Topic vectors (semantic search; empty = keyword search)"}
-   :chat/embed-url-label {:ru "URL /embeddings" :de "URL /embeddings" :en "URL /embeddings"}
-   :chat/embed-model-label {:ru "Модель эмбеддингов" :de "Embedding-Modell" :en "Embedding model"}
-   :chat/save {:ru "Сохранить" :de "Speichern" :en "Save"}
-   :chat/saved {:ru "сохранено" :de "gespeichert" :en "saved"}
    :chat/concept-tag {:ru "концепт" :de "Konzept" :en "concept"}
    :chat/accept {:ru "Принять" :de "Annehmen" :en "Accept"}
    :chat/discard {:ru "Отклонить" :de "Verwerfen" :en "Discard"}
@@ -89,18 +76,6 @@
    :chat/accept-draft {:ru "Принять (черновик)" :de "Annehmen (Entwurf)" :en "Accept (draft)"}
    :chat/question-tag {:ru "вопрос эксперту → " :de "Frage an den Experten → " :en "question for the expert → "}
    :chat/object-tag {:ru "учебный объект" :de "Lernobjekt" :en "learning object"}
-   :chat/key-where {:ru "Где взять ключ:" :de "Wo es einen Schlüssel gibt:" :en "Where to get a key:"}
-   :chat/key-get {:ru "страница ключей {p}" :de "Schlüsselseite von {p}" :en "{p} key page"}
-   :chat/key-cost {:ru "Платите вы — по тарифу провайдера, за то, что отправлено. Дневной лимит токенов ниже не даст счёту вырасти неожиданно."
-                   :de "Sie zahlen — nach dem Tarif des Anbieters, für das, was gesendet wird. Das Tageslimit unten verhindert eine überraschende Rechnung."
-                   :en "You pay — at the provider's rate, for what is sent. The daily token limit below keeps the bill from surprising you."}
-   :chat/key-check {:ru "Проверить ключ" :de "Schlüssel prüfen" :en "Check the key"}
-   :chat/key-checking {:ru "Проверяю — один короткий запрос…" :de "Prüfe — eine kurze Anfrage…" :en "Checking — one short request…"}
-   :chat/key-ok {:ru "Ключ работает: провайдер ответил. Ассистент готов." :de "Der Schlüssel funktioniert: der Anbieter hat geantwortet. Der Assistent ist bereit." :en "The key works: the provider answered. The assistant is ready."}
-   :chat/key-rejected {:ru "Провайдер не принял ключ — проверьте, что он скопирован целиком и не отозван." :de "Der Anbieter hat den Schlüssel abgelehnt — prüfen Sie, ob er vollständig kopiert und nicht widerrufen ist." :en "The provider rejected the key — check it was copied whole and has not been revoked."}
-   :chat/key-not-found {:ru "Адрес или модель не найдены — проверьте поля выше." :de "Adresse oder Modell nicht gefunden — prüfen Sie die Felder oben." :en "Address or model not found — check the fields above."}
-   :chat/key-http {:ru "Провайдер ответил ошибкой {s}." :de "Der Anbieter antwortete mit Fehler {s}." :en "The provider answered with error {s}."}
-   :chat/key-unreachable {:ru "Не удалось связаться с провайдером: нет сети, или адрес не разрешает запросы из браузера." :de "Der Anbieter war nicht erreichbar: kein Netz, oder die Adresse erlaubt keine Anfragen aus dem Browser." :en "Could not reach the provider: no network, or the address does not allow requests from a browser."}
    :chat/lead {:ru "Вставьте текст или прикрепите PDF, Word, веб-страницу, .md или .txt — я предложу темы, связи между ними и черновики материалов карточками; ничего не попадёт в граф без вашего «Принять». Можно и спросить: «чего не хватает в этой теме?»"
                :de "Fügen Sie Text ein oder hängen Sie PDF, Word, eine Webseite, .md oder .txt an — ich schlage Themen, ihre Verknüpfungen und Materialentwürfe als Karten vor; nichts landet ohne Ihr «Annehmen» im Graphen. Sie können auch fragen: «Was fehlt in diesem Thema?»"
                :en "Paste text or attach a PDF, Word file, web page, .md or .txt — I'll propose topics, the links between them and draft material as cards; nothing enters the graph until you accept it. You can also ask: “what is missing in this topic?”"}
@@ -258,10 +233,7 @@
    :chat/step-questions {:ru "составляю вопросы" :de "entwerfe Fragen" :en "drafting questions"}
    :chat/question-topic-gone {:ru "Темы этого вопроса больше нет в графе — вопрос не добавлен." :de "Das Thema dieser Frage gibt es im Graphen nicht mehr — die Frage wurde nicht hinzugefügt." :en "This question's topic is no longer in the graph — the question was not added."}
    :guide/build-empty {:ru "В файле «{name}» нет текста — курс не из чего собрать. Ничего не создано." :de "Die Datei „{name}“ enthält keinen Text — daraus lässt sich kein Kurs bauen. Nichts wurde angelegt." :en "The file “{name}” has no text — there is nothing to build a course from. Nothing was created."}
-   ;; merge-file cards (loretile.merge)
-   :chat/merge-summary {:ru "Файл «{name}»: карточек — {n}. Новые темы и связи — пунктиром на карте, изменения и удаления подсвечены на своих темах. Принимайте по одной."
-                        :de "Datei „{name}“: {n} Karten. Neue Themen und Verknüpfungen gestrichelt auf der Karte, Änderungen und Entfernungen an ihren Themen markiert. Eine nach der anderen annehmen."
-                        :en "File “{name}”: {n} cards. New topics and links are dashed on the map; edits and removals are marked on their topics. Accept them one by one."}
+   ;; cards that carry their own event (changesets, edits from the chat)
    :chat/item-tag {:ru "вопрос" :de "Frage" :en "question"}
    :chat/change-tag {:ru "изменение" :de "Änderung" :en "edit"}
    :chat/remove-tag {:ru "удаление" :de "Entfernung" :en "removal"}

@@ -1,13 +1,12 @@
 (ns loretile.sync
-  "Graphs kept by the server, SERVER-FIRST (wiki/Graph-Store.md, decided
-   2026-11-23: persistence is either local or backend). Every edit goes to
+  "Graphs kept by the server, SERVER-FIRST (wiki/Graph-Store.md): the app has
+   no other persistence (2026-11-28: no browser-only mode). Every edit goes to
    the server at once; here it is provisional until the server confirms it.
    The server's guard judges it on the graph as it stands there — a refusal
    takes the edit back at once and the banner says why; a server out of
    reach takes back every provisional edit (no offline). Others' edits are
    pulled and laid BEFORE the provisional ones; nothing is rebased, nothing
-   waits for a person. Only in backend mode with server-kept graphs
-   (`:graphs? true` in the server's meta).
+   waits for a person.
 
    Per graph, in localStorage `loretile-sync`: {gid {:seq n :confirmed k}} —
    the server's batch seq, and how many events of the local log the server
@@ -20,13 +19,10 @@
             [clojure.string :as str]
             [loretile.fold :as fold]
             [loretile.graph-store :as gs]
-            [loretile.llm :as llm]
             [loretile.store :as store]
             [loretile.sync-merge :as m]
             [promesa.core :as p]
             [reagent.core :as r]))
-
-(def enabled? (boolean (:graphs? llm/backend)))
 
 (def ^:private state-key "loretile-sync")
 
@@ -85,9 +81,29 @@
   []
   (api-get ""))
 
+(defonce ^{:doc "The server's graphs as last listed ([{:id :title :archived …}]),
+  :error when it did not answer, nil before the first answer. The truth for
+  titles, archived and which demos exist."}
+  listed (r/atom nil))
+
+(defn refresh-list!
+  "List the server's graphs again. A promise, settled either way."
+  []
+  (-> (server-graphs) (p/then #(reset! listed (vec %))) (p/catch (fn [_] (reset! listed :error)))))
+
+(defn- gone!
+  "Graph `gid` was deleted on the server: its queued edits answer so, it
+   leaves this device, the banner names it."
+  [gid]
+  (let [title (store/graph-title gid)]
+    (store/dropped! gid (map :ev/id (store/graph-events gid)) {:error :graph-deleted :detail title})
+    (store/delete-graph! gid)
+    (reset! store/last-error {:error :graph-deleted :detail title})
+    (refresh-list!)))
+
 (defn search
   "The server's search over graph `gid` in `mode` (:hybrid by default,
-   :semantic, :verbatim — see graph-local/search!): [{:id :class :title :short
+   :semantic, :verbatim — the server's projection/search): [{:id :class :title :short
    :parent :score}] best first."
   [gid text limit & [mode]]
   (-> (js/fetch (str "api/graphs/" (js/encodeURIComponent gid) "/search?q=" (js/encodeURIComponent text) "&limit=" limit
@@ -100,11 +116,10 @@
   (-> (js/fetch (str "api/graphs" path))
       (p/then (fn [^js r] (if (.-ok r) (.text r) (p/rejected (ex-info (str "HTTP " (.-status r)) {:status (.-status r)})))))))
 
-;; BACKEND MODE, step 2 (wiki/Graph-Store.md § Backend mode, the clean way):
-;; this browser keeps no log. A graph is a SEED — the server's rows at its
-;; head — and a suffix of the events since (loretile.store). The seed comes
-;; with its batch seq, so the sync entry stands exactly where it stands.
-(when enabled? (reset! store/remote? true))
+;; This browser keeps no log (wiki/Graph-Store.md § Backend mode). A graph is a
+;; SEED — the server's rows at its head — and a suffix of the events since
+;; (loretile.store). The seed comes with its batch seq, so the sync entry
+;; stands exactly where it stands.
 
 (defonce ^:private seeding (atom {}))   ; gid → the seed's fetch in flight
 
@@ -171,36 +186,55 @@
       (p/then (fn [^js r] (if (.-ok r) (.text r) (p/rejected (ex-info (str "HTTP " (.-status r)) {:status (.-status r)})))))
       (p/then reader/read-string)))
 
+(defn delete-graph!
+  "Graph `id` gone for good: deleted on the server, then here. Refused (the
+   banner says why) while another graph uses it as its ontology. A promise
+   of true when gone."
+  [id]
+  (if (seq (store/ontology-users id))
+    (do (reset! store/last-error {:error :ontology-in-use :detail id}) (p/resolved false))
+  (-> (js/fetch (str "api/graphs/" (js/encodeURIComponent id)) #js {:method "DELETE"})
+      (p/then (fn [^js r]
+                (cond
+                  ;; 404: the server never had it (a graph whose first edit never
+                  ;; reached it) — gone from here too
+                  (or (.-ok r) (= 404 (.-status r))) (store/delete-graph! id)
+                  (= 409 (.-status r)) (do (reset! store/last-error {:error :ontology-in-use :detail id}) false)
+                  :else (do (reset! store/last-error {:error :server-unreachable :detail (.-status r)}) false))))
+      (p/catch (fn [_] (reset! store/last-error {:error :server-unreachable :detail 0}) false)))))
+
 (defn open-server-graph!
   "Bring a server graph onto this device and open it: its seed (the
    server's rows) — no log is fetched or kept here. Promise of the id."
   [{:keys [id] :as meta}]
-  (p/let [_ (fetch-seed! id)]
-    (when (store/add-server-graph! meta []) id)))
+  (-> (p/let [_ (fetch-seed! id)]
+        (when (store/add-server-graph! meta []) id))
+      (p/catch (fn [e]
+                 (if (= 410 (:status (ex-data e)))
+                   (do (reset! store/last-error {:error :graph-deleted :detail (or (:title meta) id)}) (refresh-list!))
+                   (reset! store/last-error {:error :server-unreachable :detail 0}))
+                 nil))))
 
 (defonce ^:private booted (atom nil))   ; how this boot built the graph: :rows | nil
 
 (defn boot-kg!
   "Boot: the open graph's seed from the server's rows. A promise."
   []
-  (if enabled?
-    (-> (fetch-seed! @store/current) (p/then #(reset! booted :rows)) (p/catch (fn [_] nil)))
-    (p/resolved nil)))
+  (-> (fetch-seed! @store/current) (p/then #(reset! booted :rows)) (p/catch (fn [_] nil))))
 
 ;; the checks read how the graph was built at boot, the log as the server holds
 ;; it (plus what is unconfirmed here), and whether the open graph is the server's
 (set! (.-loretileBootedFrom js/window) (fn [] (some-> @booted name)))
-(when enabled?
-  (set! (.-loretileLog js/window) (fn [id] (p/then (fetch-log! (or id @store/current)) pr-str)))
-  ;; an edit as the release build can be driven: EDN in, a promise of nil (stored, in
-  ;; the graph) or the refusal printed; and whether the open graph's seed is here
-  (set! (.-loretileAppend js/window) (fn [edn] (p/then (store/append! (reader/read-string edn)) #(some-> % pr-str))))
-  (set! (.-loretileLoading js/window) (fn [] (store/loading?)))
-  (set! (.-loretileAppGraphIsServers js/window)
-        (fn []
-          (p/let [rows (fetch-text (str "/" (js/encodeURIComponent @store/current) "/rows"))]
-            (let [norm (fn [kg] (into {} (remove (fn [[k v]] (or (nil? v) (#{::fold/eidx ::fold/nbr} k)))) kg))]
-              (= (norm (gs/kg-from-dump rows)) (norm (store/kg))))))))
+(set! (.-loretileLog js/window) (fn [id] (p/then (fetch-log! (or id @store/current)) pr-str)))
+;; an edit as the release build can be driven: EDN in, a promise of nil (stored, in
+;; the graph) or the refusal printed; and whether the open graph's seed is here
+(set! (.-loretileAppend js/window) (fn [edn] (p/then (store/append! (reader/read-string edn)) #(some-> % pr-str))))
+(set! (.-loretileLoading js/window) (fn [] (store/loading?)))
+(set! (.-loretileAppGraphIsServers js/window)
+      (fn []
+        (p/let [rows (fetch-text (str "/" (js/encodeURIComponent @store/current) "/rows"))]
+          (let [norm (fn [kg] (into {} (remove (fn [[k v]] (or (nil? v) (#{::fold/eidx ::fold/nbr} k)))) kg))]
+            (= (norm (gs/kg-from-dump rows)) (norm (store/kg)))))))
 
 ;; --- one cycle: pull what others stored, push what is provisional ---------------
 
@@ -242,7 +276,6 @@
    already brings what others stored (wiki/Graph-Store.md § Backend mode)."
   [gid & [{:keys [push-only?]}]]
   (cond
-    (not enabled?) (p/resolved nil)
     ;; no seed yet: events pulled now would land before it — the seed comes first
     (nil? (get @store/seeds gid)) (do (fetch-seed! gid) (p/resolved nil))
     (@busy gid) (do (swap! again conj gid) (p/resolved nil))
@@ -260,7 +293,10 @@
             {:pulled pulled :pushed pushed})
           (p/catch (fn [e]
                      (let [{code :status body :body} (ex-data e)]
-                       (if (= 422 code)
+                       (cond
+                         ;; deleted on the server (another browser, or this one before)
+                         (= 410 code) (gone! gid)
+                         (= 422 code)
                          ;; refused on the graph as it stands there: that edit goes, now;
                          ;; the rest of the batch was not judged — it goes again
                          (let [err {:error :server-refused :detail (:error body)}]
@@ -269,13 +305,15 @@
                              (swap! again conj gid)
                              (swap! status assoc gid :ok))
                          ;; out of reach: nothing provisional may stay (no offline) —
-                         ;; but a graph never synced keeps its log for the next cycle
+                         ;; but a graph never synced keeps its log for the next cycle;
+                         ;; either way the author is told
+                         :else
                          (let [q (store/graph-events gid)
                                n (count q)]
                            (js/console.warn "loretile sync" gid (ex-message e))
                            (when (contains? @sync-state gid)
-                             (store/dropped! gid (map :ev/id q) {:error :server-unreachable :detail n})
-                             (when (pos? n) (reset! store/last-error {:error :server-unreachable :detail n})))
+                             (store/dropped! gid (map :ev/id q) {:error :server-unreachable :detail n}))
+                           (when (pos? n) (reset! store/last-error {:error :server-unreachable :detail n}))
                            (swap! status assoc gid :offline)))
                        nil)))
           (p/finally (fn []
@@ -285,27 +323,26 @@
 ;; --- the loop (vintry's rhythm) ---------------------------------------------------
 
 (defn start!
-  "Wire the hook and the timers; nothing when the server keeps no graphs."
+  "Wire the hook and the timers."
   []
-  (when enabled?
-    (js/localStorage.removeItem "loretile-conflicts")   ; local-first's conflict cards: gone with it
-    ;; the store asks here for what the server holds: a graph's seed, its whole log
-    (reset! store/fetch-seed fetch-seed!)
-    (reset! store/fetch-log fetch-log!)
-    ;; the past view: the server folds the log as it stood (…/view)
-    (add-watch store/as-of ::view
-               (fn [_ _ _ at]
-                 (if (nil? at)
-                   (reset! store/views {})
-                   (let [gid @store/current]
-                     (when-not (get @store/views [gid at])
-                       (-> (fetch-text (str "/" (js/encodeURIComponent gid) "/view?"
-                                            (str/join "&" (for [[k v] at :when v] (str (name k) "=" v)))))
-                           (p/then #(swap! store/views assoc [gid at] (gs/kg-from-dump %)))
-                           (p/catch (fn [e] (js/console.warn "loretile: the past view failed:" (ex-message e))))))))))
-    ;; every edit, in any graph, goes to the server now
-    (reset! store/on-append (fn [gid _] (sync! gid {:push-only? true})))
-    (js/setInterval #(sync! @store/current) 15000)
-    (.addEventListener js/window "focus" #(sync! @store/current))
-    (add-watch store/current ::open (fn [_ _ o n] (when (not= o n) (sync! n))))
-    (sync! @store/current)))
+  (js/localStorage.removeItem "loretile-conflicts")   ; local-first's conflict cards: gone with it
+  ;; the store asks here for what the server holds: a graph's seed, its whole log
+  (reset! store/fetch-seed fetch-seed!)
+  (reset! store/fetch-log fetch-log!)
+  ;; the past view: the server folds the log as it stood (…/view)
+  (add-watch store/as-of ::view
+             (fn [_ _ _ at]
+               (if (nil? at)
+                 (reset! store/views {})
+                 (let [gid @store/current]
+                   (when-not (get @store/views [gid at])
+                     (-> (fetch-text (str "/" (js/encodeURIComponent gid) "/view?"
+                                          (str/join "&" (for [[k v] at :when v] (str (name k) "=" v)))))
+                         (p/then #(swap! store/views assoc [gid at] (gs/kg-from-dump %)))
+                         (p/catch (fn [e] (js/console.warn "loretile: the past view failed:" (ex-message e))))))))))
+  ;; every edit, in any graph, goes to the server now
+  (reset! store/on-append (fn [gid _] (sync! gid {:push-only? true})))
+  (js/setInterval #(sync! @store/current) 15000)
+  (.addEventListener js/window "focus" #(sync! @store/current))
+  (add-watch store/current ::open (fn [_ _ o n] (when (not= o n) (sync! n))))
+  (sync! @store/current))

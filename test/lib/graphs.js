@@ -5,15 +5,19 @@ const fs = require('fs');
 const path = require('path');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// open the Graphs view and click the row whose title matches `re`
+// this device's graphs in the Graphs view; the server's graphs not opened here
+// yet are listed below them (.server-row) and are not counted
+const deviceRow = '.entity-row:not(.server-row)';
+
+// open the Graphs view and click the row of this device whose title matches `re`
 async function openGraph(page, base, re) {
   await page.goto(base + '#/graphs', { waitUntil: 'networkidle0' });
   await sleep(250);
-  const ok = await page.evaluate((src) => {
-    const a = [...document.querySelectorAll('.entity-row .entity-title')].find((e) => new RegExp(src).test(e.textContent));
+  const ok = await page.evaluate((src, sel) => {
+    const a = [...document.querySelectorAll(sel + ' .entity-title')].find((e) => new RegExp(src).test(e.textContent));
     if (a) a.click();
     return !!a;
-  }, re.source);
+  }, re.source, deviceRow);
   await sleep(700);
   return ok;
 }
@@ -22,7 +26,7 @@ async function openGraph(page, base, re) {
 async function listRows(page, base) {
   await page.goto(base + '#/graphs', { waitUntil: 'networkidle0' });
   await sleep(250);
-  return page.$$eval('.entity-row', (es) => es.map((e) => (e.classList.contains('on') ? '*' : '') + e.querySelector('.entity-title').textContent));
+  return page.$$eval(deviceRow, (es) => es.map((e) => (e.classList.contains('on') ? '*' : '') + e.querySelector('.entity-title').textContent));
 }
 
 // «Новый граф» in the Graphs view: the form takes a title and an ontology —
@@ -60,19 +64,35 @@ async function passTriage(page, what = 'content', ontology = 'learning') {
 // ONLY — returns null on a release build so the check can skip.
 async function graphFromOntologyFile(page, file, title) {
   const text = fs.readFileSync(file, 'utf8');
-  return page.evaluate((text, fname, title) => {
+  return page.evaluate(async (text, fname, title) => {
     if (typeof loretile === 'undefined' || !loretile.store || !loretile.store.read_profile) return null;
     const kw = cljs.core.keyword, get = cljs.core.get;
+    // a graph is on the server once its first event is: until then bind! refuses
+    // at once (:no-whole-ontology), writing nothing
+    const onServer = async (id) => {
+      for (let i = 0; i < 100; i++) {
+        const r = await fetch('api/graphs/' + id);
+        if (r.ok && /:ev\/id/.test(await r.text())) return true;
+        await new Promise((ok) => setTimeout(ok, 100));
+      }
+      return false;
+    };
     const r = loretile.store.read_profile(text, fname);
     const err = get(r, kw('error'));
     if (err) { cljs.core.reset_BANG_(loretile.store.last_error, err); return false; }
     const oid = loretile.store.new_ontology_graph_BANG_('Онтология: ' + title, get(r, kw('profile')));
+    if (!(await onServer(oid))) return false;
     const gid = loretile.store.new_graph_BANG_(title);
-    const bad = loretile.store.bind_BANG_(gid, oid);
+    if (!(await onServer(gid))) return false;
+    let bad;
+    for (let i = 0; i < 100; i++) {
+      bad = await loretile.store.bind_BANG_(gid, oid);
+      if (!(bad && cljs.core._EQ_(get(bad, kw('error')), kw('no-whole-ontology')))) break;
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
     if (bad) { cljs.core.reset_BANG_(loretile.store.last_error, bad); return false; }
     location.hash = '#/';
     return true;
   }, text, path.basename(file), title);
 }
-
 module.exports = { openGraph, listRows, newGraph, graphFromOntologyFile, passTriage, sleep };

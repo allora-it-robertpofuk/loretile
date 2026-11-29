@@ -3,14 +3,16 @@
 // a remembered switch to free physics; detail by zoom (counts only up
 // close, on hover or selection); and a topic opened from search brought
 // into view when it is off screen. On the SQL demo.
-// Usage: serve public/ on :8291; node test/map-check.js
+// Usage: node test/map-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
 
 (async () => {
+  const app = await startApp({ demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', headless: 'new', args: ['--no-sandbox', '--disable-gpu'] });
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.log('PAGE ERROR', e.message));
@@ -19,7 +21,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   await page.evaluate(() => { localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1'); });
   await page.reload({ waitUntil: 'networkidle0' }); await sleep(300);
-  await page.click('.load-demo'); await sleep(3500);
+  await page.click('.load-demo'); await app.loaded(page); await sleep(2000);
 
   // x of a node by its title (the <title> every node carries)
   const xOf = (title) => page.evaluate((t) => { const g = [...document.querySelectorAll('.node')].find((n) => n.querySelector(':scope > title')?.textContent.startsWith(t));
@@ -80,6 +82,8 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   check(chips.every(Boolean), 'and each chip still answers where it is drawn');
 
   await browser.close();
+
+  await app.stop();
   console.log(failures ? 'MAP CHECK FAILED' : 'MAP CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

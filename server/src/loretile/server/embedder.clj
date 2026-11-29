@@ -1,8 +1,9 @@
 (ns loretile.server.embedder
   "The server's embedder (wiki/Graph-Store.md § Embeddings): texts of the
    projection with no vector for [:llm :embed-model] → the gateway's
-   OpenAI-shaped /embeddings ([:llm :embed-url], with its token) → the
-   `vectors` table. Every call, the search query's too, passes a DAILY
+   OpenAI-shaped /embeddings ([:llm :embed-url], with its token) — or, with
+   no gateway for embeddings, the local model (loretile.server.embed) → the
+   `vectors` table. Every gateway call, the search query's too, passes a DAILY
    token cap ([:llm :embed-daily-tokens], tokens ≈ chars/4, kept in the
    projection's `spend` table so a restart does not reopen it) that fails
    CLOSED: past it nothing is embedded until the next UTC day. A failed
@@ -12,6 +13,7 @@
    5 s as catch-up (a rebuild, a restart, texts a failed call left)."
   (:require [clojure.data.json :as json]
             [loretile.server.config :as config]
+            [loretile.server.embed :as local]
             [loretile.server.log :refer [log]]
             [loretile.server.projection :as proj]
             [loretile.server.token :as token])
@@ -20,11 +22,17 @@
            (java.time Duration LocalDate ZoneOffset)
            (java.util.concurrent LinkedBlockingQueue TimeUnit)))
 
+(defn- gateway-model
+  ([] (gateway-model @config/current))
+  ([cfg] (let [{:keys [embed-url embed-model]} (:llm cfg)]
+           (when (and (seq embed-url) (seq embed-model)) embed-model))))
+
 (defn model
-  "The vectors' model key, or nil when embeddings are not configured."
-  []
-  (let [{:keys [embed-url embed-model]} (config/get-in-config [:llm])]
-    (when (and (seq embed-url) (seq embed-model)) embed-model)))
+  "The vectors' model key: the gateway's, else the local model when its
+   files are there (loretile.server.embed), else nil."
+  ([] (model @config/current))
+  ([cfg] (or (gateway-model cfg)
+             (when (local/available? cfg) (get-in cfg [:embed :local-model])))))
 
 (defn- tokens [texts] (reduce + (map #(quot (+ (count %) 3) 4) texts)))
 (defn- today [] (str (LocalDate/now ZoneOffset/UTC)))
@@ -79,10 +87,8 @@
       (throw (ex-info (str "the gateway answered " (.statusCode r)) {:status (.statusCode r)})))
     (->> (get (json/read-str (.body r)) "data") (sort-by #(get % "index")) (mapv #(get % "embedding")))))
 
-(defn embed!
-  "texts → vectors, or nil when no model is configured or the cap refuses."
-  [db texts]
-  (when (and (model) (seq texts) (admit! db texts))
+(defn- gateway-embed! [db texts]
+  (when (admit! db texts)
     ;; the gateway answered and refused (a status, no vectors): nothing was
     ;; embedded — the tokens go back, or a gateway down for minutes, or one
     ;; text it always refuses, spent the day's cap on retries. A call that
@@ -91,6 +97,15 @@
          (catch clojure.lang.ExceptionInfo e
            (when (:status (ex-data e)) (proj/spend! db (today) (- (tokens texts))))
            (throw e)))))
+
+(defn embed!
+  "texts → vectors, or nil when no model is configured or the cap refuses.
+   The local model costs no tokens, so it is outside the cap."
+  [db texts]
+  (cond
+    (empty? texts) nil
+    (gateway-model) (gateway-embed! db texts)
+    (model) (mapv :vec (local/embed texts))))
 
 (defn- run-once!
   "Embed pending texts batch by batch until none are left or the cap stops it."

@@ -7,12 +7,12 @@
 //  A6  a new course never takes an existing course's id
 //  A10 the sitting is not swapped while a call runs in it
 //  A14 a course whose PREREQUISITE was deprecated cannot be republished
-// Usage: serve public/ on :8291; node test/review-check.js
+// Usage: node test/review-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -23,6 +23,8 @@ const CRAFTED = path.join(dir, 'log.edn');
 fs.writeFileSync(CRAFTED, '{:ev/id "x1" :ev/ns "g" :ev/actor "a" :ev/ts 1 :ev/type :change :ops [[:graph-set {:ontology "evil" :ontology-copy {:id "evil" :title "Evil" :node-types [{:id :thing :label "thing"}] :relations [{:id :requires :label "requires" :from #{:thing} :to #{:thing} :ordering? true}]}}]]}\n');
 
 (async () => {
+  const app = await startApp({ shape: 'anthropic', demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', headless: 'new', args: ['--no-sandbox', '--disable-gpu'] });
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.log('PAGE ERROR', e.message));
@@ -31,7 +33,7 @@ fs.writeFileSync(CRAFTED, '{:ev/id "x1" :ev/ns "g" :ev/actor "a" :ev/ts 1 :ev/ty
   await page.evaluateOnNewDocument(() => {
     const orig = window.fetch.bind(window);
     window.fetch = (url, opts) => {
-      if (!String(url).includes('api.anthropic.com')) return orig(url, opts);
+      if (!String(url).endsWith('api/llm')) return orig(url, opts);
       // a slow model: the sitting stays busy for a while
       return new Promise((res) => setTimeout(() => res(new Response(JSON.stringify({ content: [{ type: 'text', text: '{"concepts":[],"note":"ок"}' }] }), { status: 200 })), 2500));
     };
@@ -43,11 +45,10 @@ fs.writeFileSync(CRAFTED, '{:ev/id "x1" :ev/ns "g" :ev/actor "a" :ev/ts 1 :ev/ty
   await page.evaluate(() => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
-    localStorage.setItem('loretile-llm-config', '{:preset :anthropic :shape :anthropic :url "https://api.anthropic.com/v1/messages" :model "test" :key "sk-test"}');
   });
   await page.reload({ waitUntil: 'networkidle0' }); await sleep(400);
-  await page.click('.load-demo'); await sleep(1500);
-  const log0 = await page.evaluate(() => loretileLog());
+  await page.click('.load-demo'); await app.loaded(page);
+  const log0 = await page.evaluate(async () => await loretileLog());
 
   // --- A3 -------------------------------------------------------------------
   // import lives in the Graphs view and makes a graph of its own (2026-11-19)
@@ -56,7 +57,7 @@ fs.writeFileSync(CRAFTED, '{:ev/id "x1" :ev/ns "g" :ev/actor "a" :ev/ts 1 :ev/ty
   const a3 = await text('div.error');
   check(/не импортирован/.test(a3), 'A3: a log whose ontology copy takes «requires» is refused, in words');
   check(/:refused :bad-profile/.test(a3), 'A3: refused by the guard (an unsound vocabulary), not by the schema');
-  check((await page.evaluate(() => loretileLog())) === log0, 'A3: and the open graph is unchanged');
+  check((await page.evaluate(async () => await loretileLog())) === log0, 'A3: and the open graph is unchanged');
   await page.evaluate(() => { const b = document.querySelector('div.error button'); if (b) b.click(); });
 
   // --- A5 -------------------------------------------------------------------
@@ -87,11 +88,11 @@ fs.writeFileSync(CRAFTED, '{:ev/id "x1" :ev/ns "g" :ev/actor "a" :ev/ts 1 :ev/ty
   const h2 = await publish('Основы: запросов');
   check(/#\/course\/основы-запросов$/.test(h1) && /#\/course\/основы-запросов-2$/.test(h2),
     'A6: two titles with the same slug get two courses (' + h1 + ', ' + h2 + ')');
-  check(((await page.evaluate(() => loretileLog())).match(/\[:node-set "основы-запросов" /g) || []).length === 1, 'A6: the first course was not overwritten');
+  check(((await page.evaluate(async () => await loretileLog())).match(/\[:node-set "основы-запросов" /g) || []).length === 1, 'A6: the first course was not overwritten');
 
   // --- A14 ------------------------------------------------------------------
   // a prerequisite of the demo course (a requires-edge target that is not a course target)
-  const log1 = await page.evaluate(() => loretileLog());
+  const log1 = await page.evaluate(async () => await loretileLog());
   const course = log1.match(/\[:node-set "([^"]+)" \{:title "[^"]*", :targets \[([^\]]*\])*\]/);
   const cid = course[1];
   const targets = new Set([...course[0].matchAll(/\["([^"]+)" :/g)].map((m) => m[1]));
@@ -99,11 +100,10 @@ fs.writeFileSync(CRAFTED, '{:ev/id "x1" :ev/ns "g" :ev/actor "a" :ev/ts 1 :ev/ty
   const reach = new Set(targets); let grew = true;
   while (grew) { grew = false; for (const [a, b] of edges) if (reach.has(a) && !reach.has(b)) { reach.add(b); grew = true; } }
   const prereq = [...reach].find((x) => !targets.has(x));
-  await page.evaluate((id) => {
-    const log = loretileLog();
-    localStorage.setItem('loretile-kg-log', log.replace(/\]\s*$/, ` {:ev/id "dep-1" :ev/ns "t" :ev/actor "t" :ev/ts 9999999999 :ev/type :change :ops [[:node-set "${id}" {:status :deprecated}]]}]`));
-  }, prereq);
-  await page.goto(BASE + '#/course/' + encodeURIComponent(cid), { waitUntil: 'networkidle0' }); await page.reload({ waitUntil: 'networkidle0' }); await sleep(600);
+  // the prerequisite deprecated on the server, as another author would
+  await fetch(BASE + 'api/graphs/demo-sql/events', { method: 'POST', headers: { 'content-type': 'application/edn' },
+    body: `{:after 0 :events [{:ev/id "dep-1" :ev/ns "demo-sql" :ev/actor "t" :ev/ts 9999999999 :ev/type :change :ops [[:node-set "${prereq}" {:status :deprecated}]]}]}` });
+  await page.goto(BASE + '#/course/' + encodeURIComponent(cid), { waitUntil: 'networkidle0' }); await page.reload({ waitUntil: 'networkidle0' }); await app.loaded(page); await sleep(600);
   check(prereq && await page.$eval('.republish', (b) => b.disabled).catch(() => false),
     'A14: a deprecated prerequisite (' + prereq + ') blocks the republish of ' + cid);
 
@@ -160,6 +160,8 @@ fs.writeFileSync(CRAFTED, '{:ev/id "x1" :ev/ns "g" :ev/actor "a" :ev/ts 1 :ev/ty
   check(serials[0] === 2 && serials[1] === 2, 'a reference and an identical answer get the same serial id (' + serials + ')');
 
   await browser.close();
+
+  await app.stop();
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(failures ? 'REVIEW CHECK FAILED' : 'REVIEW CHECK OK');
   process.exit(failures ? 1 : 0);

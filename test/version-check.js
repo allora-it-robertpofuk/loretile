@@ -4,10 +4,10 @@
 // by the passage each quotes: gone from the new text → its own card, «the
 // meaning changed» suggested; still there → one card for all, «just
 // corrections»; nothing to check → its own card as before.
-// Usage: serve public/ on :8291; node test/version-check.js
+// Usage: node test/version-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
 const fs = require('fs'); const os = require('os'); const path = require('path');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -25,6 +25,9 @@ const LOG = '[' + [
 ].join(' ') + ']';
 
 (async () => {
+  const app = await startApp();
+  await app.seed('demo', LOG);
+  const BASE = app.base;
   const browser = await puppeteer.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', headless: 'new', args: ['--no-sandbox', '--disable-gpu'] });
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.log('PAGE ERROR', e.message));
@@ -35,12 +38,11 @@ const LOG = '[' + [
   await page.evaluate(async (l, old) => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
-    localStorage.setItem('loretile-kg-log', l);
     // the old version's text, as the blob store kept it since its upload
     const d = await navigator.storage.getDirectory();
     const fh = await d.getFileHandle('src-ap-old.md', { create: true }); const w = await fh.createWritable(); await w.write(old); await w.close();
   }, LOG, OLD);
-  await page.goto(BASE + '#/chat', { waitUntil: 'networkidle0' }); await page.reload({ waitUntil: 'networkidle0' }); await sleep(600);
+  await page.goto(BASE + '#/chat', { waitUntil: 'networkidle0' }); await page.reload({ waitUntil: 'networkidle0' }); await app.loaded(page);
   await (await page.$('.composer input[type=file]')).uploadFile(path.join(dir, 'accounts-payable.md')); await sleep(1200);
   await page.click('.card-version .version-yes'); await sleep(1000);
 
@@ -65,6 +67,7 @@ const LOG = '[' + [
   check(!/устарел/i.test(await page.$eval('.panel', (e) => e.textContent).catch(() => '')), 'the unchanged one does not');
 
   await browser.close();
+  await app.stop();
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(failures ? 'VERSION CHECK FAILED' : 'VERSION CHECK OK');
   process.exit(failures ? 1 : 0);

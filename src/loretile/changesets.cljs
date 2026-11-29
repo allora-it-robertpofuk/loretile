@@ -17,14 +17,12 @@
 (defonce pending (r/atom []))   ; the open graph's: [{:id :title :source}]
 
 (defn refresh!
-  "The open graph's pending changesets, from the server. Backend mode only."
+  "The open graph's pending changesets, from the server."
   []
-  (if-not sync/enabled?
-    (reset! pending [])
-    (let [gid @store/current]
-      (-> (sync/changesets gid)
-          (p/then #(when (= gid @store/current) (reset! pending (vec %))))
-          (p/catch (fn [_] nil))))))
+  (let [gid @store/current]
+    (-> (sync/changesets gid)
+        (p/then #(when (= gid @store/current) (reset! pending (vec %))))
+        (p/catch (fn [_] nil)))))
 
 ;; listed again whenever another graph is opened
 (defonce ^:private watcher

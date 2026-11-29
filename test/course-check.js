@@ -1,11 +1,11 @@
-// Course composition end-to-end: seed a small KG into localStorage, open
+// Course composition end-to-end: seed a small KG on the server, open
 // «Новый курс», pick two targets with levels, publish → the course node
 // (`:is :course`) lands in the log, the course panel shows per-target readiness (level-
 // aware) and the out-of-course prerequisite, the map dims everything else.
-// Usage: serve public/, then: node test/course-check.js [baseUrl]
+// Usage: node test/course-check.js (it starts the server: test/lib/app.js)
 
 const puppeteer = require('puppeteer-core');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const CHROME = process.env.CHROME_BIN || '/usr/bin/google-chrome';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
@@ -29,6 +29,9 @@ const SEED = '[' + [
 ].join(' ') + ']';
 
 (async () => {
+  const app = await startApp();
+  await app.seed('demo', SEED);
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: CHROME, headless: 'new',
     args: ['--no-sandbox', '--disable-gpu', '--lang=ru'],
@@ -46,7 +49,7 @@ const SEED = '[' + [
     const orig = window.fetch.bind(window);
     window.__llmCalls = [];
     window.fetch = (url, opts) => {
-      if (String(url).includes('api.anthropic.com')) {
+      if (String(url).endsWith('api/llm')) {
         window.__llmCalls.push(JSON.parse(opts.body));
         return Promise.resolve(new Response(JSON.stringify({
           content: [{ type: 'text', text: JSON.stringify(mock) }] }), { status: 200 }));
@@ -56,15 +59,13 @@ const SEED = '[' + [
   }, MOCK);
 
   await page.goto(BASE, { waitUntil: 'networkidle0' });
-  await page.evaluate((seed) => {
+  await page.evaluate(() => {
     localStorage.clear();
     localStorage.setItem('loretile-locale', 'ru'); localStorage.setItem('loretile-tour-done','1'); localStorage.setItem('loretile-chat-tour-done','1'); localStorage.setItem('loretile-learn-tour-done','1');
-    localStorage.setItem('loretile-kg-log', seed);
-    localStorage.setItem('loretile-llm-config',
-      '{:preset :anthropic :shape :anthropic :url "https://api.anthropic.com/v1/messages" :model "test" :key "sk-test"}');
-  }, SEED);
+  });
   await page.goto(BASE + '#/course/new', { waitUntil: 'networkidle0' });
   await page.reload({ waitUntil: 'networkidle0' });
+  await app.loaded(page);
   await sleep(300);
 
   check((await page.$$('.crow')).length === 3, 'course form lists the 3 concepts');
@@ -118,7 +119,7 @@ const SEED = '[' + [
   await page.click('.course-summary button.primary');
   await sleep(300);
   { const h = await page.evaluate(() => location.hash); check(/#\/course\/sql-/.test(h), 'publish navigates to the course [' + h + ']'); }
-  check((await page.evaluate(() => loretileLog())).split('[:node-set ').slice(1).some((o) => o.includes(':is :course')),
+  check((await page.evaluate(async () => await loretileLog())).split('[:node-set ').slice(1).some((o) => o.includes(':is :course')),
     'the published course is in the log');
   check(/1 \/ 1 готовы/.test(await page.$eval('.panel-head', (e) => e.textContent)), 'course panel: every target ready');
   check(/порог сдачи 80%/.test(await page.$eval('.panel', (e) => e.textContent)), 'threshold shown');
@@ -137,6 +138,7 @@ const SEED = '[' + [
   await page.screenshot({ path: 'test/shot-course-mobile.png' });
 
   await browser.close();
+  await app.stop();
   console.log(failures === 0 ? 'COURSE CHECK OK' : 'COURSE CHECK FAILED: ' + failures);
   process.exit(failures === 0 ? 0 : 1);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(2); });

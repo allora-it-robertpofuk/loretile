@@ -5,10 +5,10 @@
 //  #4 mastery respects level: a novice pass does not credit professional
 //  #5 an item/object edit can be declared material
 //  #6 «assisted» = the learner asked the tutor since the last check, learn only
-// Usage: make engines; serve public/ on :8291; node test/integrity-check.js
+// Usage: node test/integrity-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
 const fs = require('fs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -22,6 +22,9 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
 }
 
 (async () => {
+  let app = await startApp({ shape: 'anthropic', demos: true });
+  let BASE = app.base;
+  let used = false;   // the server's demos are shared: a section that changes one starts on a fresh server
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -33,7 +36,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
   await page.evaluateOnNewDocument(() => {
     const orig = window.fetch.bind(window);
     window.fetch = (url, opts) => {
-      if (String(url).includes('api.anthropic.com')) {
+      if (String(url).endsWith('api/llm')) {
         const text = 'Короткий ответ репетитора.';
         return Promise.resolve(new Response(JSON.stringify({ content: [{ type: 'text', text }] }), { status: 200 }));
       }
@@ -88,11 +91,12 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
     return maps[maps.length - 1] || '';
   });
   const fresh = async () => {
+    if (used) { await app.stop(); app = await startApp({ shape: 'anthropic', demos: true }); BASE = app.base; }
+    used = true;
     await page.goto(BASE + '#/', { waitUntil: 'networkidle0' });
     await page.evaluate(() => {
       localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
       for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
-      localStorage.setItem('loretile-llm-config', '{:preset :anthropic :shape :anthropic :url "https://api.anthropic.com/v1/messages" :model "test" :key "sk-test"}');
     });
     await page.reload({ waitUntil: 'networkidle0' }); await sleep(400);
   };
@@ -100,7 +104,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
   // --- #3 + #6 on a three-question topic -------------------------------------
   await fresh();
   await page.evaluate(() => [...document.querySelectorAll('button.demo-row')].find((b) => /виноград/i.test(b.textContent)).click());
-  await sleep(1500);
+  await app.loaded(page); await sleep(300);
   await page.goto(BASE + '#/learn/vineyard-season', { waitUntil: 'networkidle0' }); await sleep(500);
   await page.click('.learn .start'); await sleep(300);
   let n = 0;
@@ -147,7 +151,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
   // --- a target whose every question was burned blocks the pass ---------------
   await fresh();
   await page.evaluate(() => [...document.querySelectorAll('button.demo-row')].find((b) => /виноград/i.test(b.textContent)).click());
-  await sleep(1500);
+  await app.loaded(page); await sleep(300);
   await page.evaluate(() => {
     const gid = (localStorage.getItem('loretile-graph') || '').replace(/"/g, '');
     const a = [1, 2, 3].map((i) => `{:item "i-vin-vine-anatomy-${i}" :concept "vine-anatomy" :correct? false :ctx :final :debriefed? true :level :apprentice :ts ${i} :graph "${gid}" :course "vineyard-season" :run "planted" :round 1}`);
@@ -174,7 +178,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
 
   // --- #4: a novice pass does not credit a professional target -----------------
   await fresh();
-  await page.click('.load-demo'); await sleep(1500);
+  await page.click('.load-demo'); await app.loaded(page); await sleep(300);
   const plant = (level) => page.evaluate((lvl) => {
     const gid = (localStorage.getItem('loretile-graph') || '').replace(/"/g, '');   // stored as an EDN string
     const a = `{:item "i-window-1" :concept "window" :correct? true :ctx :final :level :${lvl} :ts 1 :graph "${gid}" :course "sql-reporting" :run "planted" :round 1}`;
@@ -196,7 +200,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
   await page.$eval('.item .form.edit input', (e) => { e.value = ''; });
   await page.type('.item .form.edit input', 'Переписанный вопрос по смыслу');
   await page.click('.item .form.edit button.primary'); await sleep(400);
-  const log = await page.evaluate(() => loretileLogs());
+  const log = await page.evaluate(() => loretileLog());
   const v = log.split('{:ev/id').find((e) => e.includes('Переписанный вопрос по смыслу')) || '';
   check(/:ev\/type :change/.test(v) && /:edit :material/.test(v), '#5 it is recorded as a material version');
   await page.goto(BASE + '#/c/where', { waitUntil: 'networkidle0' }); await sleep(500);
@@ -206,11 +210,11 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
   // --- #8 #9 #11: what a learner reads, and which publication a retake gets ---
   await fresh();
   await page.evaluate(() => [...document.querySelectorAll('button.demo-row')].find((b) => /виноград/i.test(b.textContent)).click());
-  await sleep(1500);
-  const inject = (evs) => page.evaluate((evs) => {
-    const log = loretileLog();
-    localStorage.setItem('loretile-kg-log', log.replace(/\]\s*$/, ' ' + evs.join(' ') + ']'));
-  }, evs);
+  await app.loaded(page); await sleep(300);
+  // events written on the server into the open graph; the page reads them on its next load
+  const post = (evs) => page.evaluate((evs) => fetch('api/graphs/' + cljs.core.deref(loretile.store.current) + '/events', {
+    method: 'POST', headers: { 'content-type': 'application/edn' }, body: '{:after 0 :events [' + evs.join(' ') + ']}' }).then((r) => r.text()), evs);
+  const inject = (evs) => post(evs);
   const ev = (id, body) => `{:ev/id "${id}" :ev/ns "vineyard" :ev/actor "t" :ev/ts 9999999999 ${body}}`;
   await inject([
     ev('t-o1', ':ev/type :change :ops [[:node-set "o-drafted" {:is :object :concept-id "ripeness" :kind :explanation :level :apprentice :locale "ru" :origin :drafted :text "Черновик: сахар растёт, кислота падает."}]]'),
@@ -233,7 +237,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
     '#8 the learner sees that the AI-drafted material was accepted by a curator');
   check(!/ENGLISH ONLY MATERIAL/.test(topicCard), '#9 material in another language is not shown in this course');
   check(!/ТОЛЬКО ДЛЯ ПРОФИ/.test(topicCard), '#9 material deeper than the course\'s level is not shown');
-  await page.evaluate(() => { window.__sys = null; const f = window.fetch; window.fetch = (u, o) => { if (String(u).includes('anthropic')) window.__sys = JSON.parse(o.body).system; return f(u, o); }; });
+  await page.evaluate(() => { window.__sys = null; const f = window.fetch; window.fetch = (u, o) => { if (String(u).endsWith('api/llm')) window.__sys = JSON.parse(o.body).system; return f(u, o); }; });
   await ask('что тут главное?');
   const sys = await page.evaluate(() => window.__sys || '');
   check(/Черновик: сахар растёт/.test(sys) && !/ENGLISH ONLY/.test(sys) && !/ТОЛЬКО ДЛЯ ПРОФИ/.test(sys),
@@ -262,7 +266,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
   // the old cut kept learning a retired topic with no word about it
   await fresh();
   await page.evaluate(() => [...document.querySelectorAll('button.demo-row')].find((b) => /виноград/i.test(b.textContent)).click());
-  await sleep(1500);
+  await app.loaded(page); await sleep(300);
   await page.goto(BASE + '#/learn/vineyard-season', { waitUntil: 'networkidle0' }); await sleep(500);
   await page.click('.learn .start'); await sleep(300);
   check(await page.$('.retired-note') === null, 'a run on the current publication carries no retired note');
@@ -273,13 +277,16 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
     'the pinned run names the topic the author retired since: ' + note1.slice(0, 80));
   // a newer publication that still holds the retired topic promises nothing
   // (review 2026-10-16 A14) …
-  const republishAs = (id, retarget) => page.evaluate((id, retarget) => {
-    const log = loretileLog();
-    const pub = log.split('{:ev/id').filter((e) => /:node-set "vineyard-season" \{/.test(e) && /:is :course/.test(e)).pop();
-    let again = '{:ev/id' + pub.replace(/^ "[^"]+"/, ' "' + id + '"').replace(/\s*\]\s*$/, '');
-    if (retarget) again = again.replace(/:targets \[[^]*?\]\]/, ':targets [["vine-anatomy" :apprentice]]');
-    localStorage.setItem('loretile-kg-log', log.replace(/\]\s*$/, ' ' + again + ']'));
-  }, id, retarget);
+  const republishAs = async (id, retarget) => {
+    const again = await page.evaluate(async (id, retarget) => {
+      const evs = cljs.core.into_array(cljs.reader.read_string(await loretileLog())).map((e) => cljs.core.pr_str(e));
+      const pub = evs.filter((e) => /:node-set "vineyard-season" \{/.test(e) && /:is :course/.test(e)).pop();
+      let again = pub.replace(/^\{:ev\/id "[^"]+"/, '{:ev/id "' + id + '"');
+      if (retarget) again = again.replace(/:targets \[[^]*?\]\]/, ':targets [["vine-anatomy" :apprentice]]');
+      return again;
+    }, id, retarget);
+    await post([again]);
+  };
   await republishAs('t-p2', false);
   await page.reload({ waitUntil: 'networkidle0' }); await sleep(600);
   check(/когда выйдет новая/.test(await text('.retired-note')), 'a newer publication that still holds the topic is no «new version» for it');
@@ -294,7 +301,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
   const genRun = async (personal) => {
     await fresh();
     await page.evaluate(() => [...document.querySelectorAll('button.demo-row')].find((b) => /виноград/i.test(b.textContent)).click());
-    await sleep(1500);
+    await app.loaded(page); await sleep(300);
     if (personal) await page.evaluate(() => localStorage.setItem('loretile-graphs',
       localStorage.getItem('loretile-graphs').replace('{:id "demo-vineyard"', '{:personal? true :id "demo-vineyard"')));
     await inject([
@@ -326,6 +333,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
   check(/самопроверка/.test(vcard), '#8 so does its catalog card');
 
   await browser.close();
+  await app.stop();
   console.log(failures ? 'INTEGRITY CHECK FAILED' : 'INTEGRITY CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

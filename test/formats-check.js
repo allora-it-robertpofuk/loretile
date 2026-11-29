@@ -4,14 +4,14 @@
 // text: headings as markdown marks, paragraphs and table cells kept,
 // scripts, styles and navigation dropped. Fixtures are built here: two real
 // zips (deflated, as Word writes, and stored, as some tools do).
-// Usage: serve public/ on :8291; node test/formats-check.js
+// Usage: node test/formats-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
 const G = require('./lib/graphs');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const zlib = require('zlib');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -68,6 +68,8 @@ fs.writeFileSync(HTML, `<!doctype html><html><head><title>t</title><style>.x{col
 <footer>FOOTER-TEXT © 2026</footer></body></html>`);
 
 (async () => {
+  const app = await startApp({ shape: 'anthropic' });
+  const BASE = app.base;
   // Chromium without a UTF-8 locale cannot open a non-ASCII path: the upload
   // of «Обрезка.docx» then silently does nothing (cloud sessions have no LANG)
   const browser = await puppeteer.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -79,7 +81,7 @@ fs.writeFileSync(HTML, `<!doctype html><html><head><title>t</title><style>.x{col
     const orig = window.fetch.bind(window);
     window.__sent = [];
     window.fetch = (url, opts) => {
-      if (String(url).includes('api.anthropic.com')) {
+      if (String(url).endsWith('api/llm')) {
         const body = JSON.parse(opts.body);
         window.__sent.push(body.messages[0].content);
         return Promise.resolve(new Response(JSON.stringify({ content: [{ type: 'text', text: JSON.stringify({ concepts: [], note: 'Прочитал.' }) }] }), { status: 200 }));
@@ -92,7 +94,6 @@ fs.writeFileSync(HTML, `<!doctype html><html><head><title>t</title><style>.x{col
   await page.evaluate(() => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
-    localStorage.setItem('loretile-llm-config', '{:preset :anthropic :shape :anthropic :url "https://api.anthropic.com/v1/messages" :model "test" :key "sk-test"}');
   });
   await page.goto(BASE + '#/chat', { waitUntil: 'networkidle0' }); await page.reload({ waitUntil: 'networkidle0' }); await sleep(400);
   check(/\.docx/.test(await page.$eval('.composer input[type=file]', (i) => i.accept)) && /\.html/.test(await page.$eval('.composer input[type=file]', (i) => i.accept)),
@@ -132,6 +133,7 @@ fs.writeFileSync(HTML, `<!doctype html><html><head><title>t</title><style>.x{col
   check(!/SCRIPT-TEXT|NAV-TEXT|FOOTER-TEXT|color:red/.test(h), 'scripts, styles, navigation and the footer are dropped');
 
   await browser.close();
+  await app.stop();
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(failures ? 'FORMATS CHECK FAILED' : 'FORMATS CHECK OK');
   process.exit(failures ? 1 : 0);

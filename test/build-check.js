@@ -3,12 +3,12 @@
 // becomes a private graph, the intake drafts topics, choice questions are
 // drafted (malformed ones dropped), the course is assembled from ready topics
 // and opens. What the learner accepts there is `generated` (ruling 2026-10-02).
-// Usage: make engines; serve public/ on :8291; node test/build-check.js
+// Usage: make engines; node test/build-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -63,6 +63,8 @@ const questionsFor = (user) => {
 };
 
 (async () => {
+  const app = await startApp();
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -76,7 +78,7 @@ const questionsFor = (user) => {
   await page.evaluateOnNewDocument((R, F) => {
     const orig = window.fetch.bind(window);
     window.fetch = (url, opts) => {
-      if (String(url).includes('api.anthropic.com')) {
+      if (String(url).endsWith('api/llm')) {
         const body = JSON.parse(opts.body);
         const sys = body.system || '';
         if (/проверочных вопроса/.test(sys)) {
@@ -91,7 +93,7 @@ const questionsFor = (user) => {
     };
   }, REPLIES, questionsFor.toString());
   const text = (sel) => page.$eval(sel, (e) => e.textContent).catch(() => '');
-  const log = () => page.evaluate(() => loretileLogs());
+  const log = () => page.evaluate(async () => await loretileLog());
   // one segment per [:node-set "id" {props}] op; `cls` keeps those whose :is is that class
   const nodeOps = (l, cls) => l.split('[:node-set ').slice(1).filter((o) => o.includes(':is :' + cls));
 
@@ -99,7 +101,6 @@ const questionsFor = (user) => {
   await page.evaluate(() => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
-    localStorage.setItem('loretile-llm-config', '{:preset :anthropic :shape :anthropic :url "https://api.anthropic.com/v1/messages" :model "test" :key "sk-test"}');
   });
   await page.goto(BASE + '#/courses', { waitUntil: 'networkidle0' }); await page.reload({ waitUntil: 'networkidle0' }); await sleep(500);
 
@@ -182,6 +183,7 @@ const questionsFor = (user) => {
   check(/Какая обжарка|температуре|первый крэк|Что растёт|Чем различаются|это…|Вопрос \d по/i.test(await text('.qcard:not(.done) .stem')), 'and the learner\'s own questions run in the diagnostic');
 
   await browser.close();
+  await app.stop();
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(failures ? 'BUILD CHECK FAILED' : 'BUILD CHECK OK');
   process.exit(failures ? 1 : 0);

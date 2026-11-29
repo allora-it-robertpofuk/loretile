@@ -2,14 +2,35 @@
 // a reply asking for {"tools":[…]} gets the results appended and is asked
 // again — at most two rounds — and writes still arrive only as cards.
 // The model is a scripted mock; the tools run against the real demo graph.
-// Usage: make engines; serve public/ on :8291; node test/tools-check.js
+// Usage: node test/tools-check.js (it starts the server: test/lib/app.js)
+const fs = require('fs');
 const puppeteer = require('puppeteer-core');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
 
+// the SQL demo, with what the tutor must NOT read added just before the course's
+// last publication (so the pinned learner sees it all): material in another
+// language and above the course's level, a German question on every topic, and
+// a topic outside the course that requires WHERE
+const SQL = fs.readFileSync(__dirname + '/../kg/demo/sql.ru.edn', 'utf8').split('\n').filter((l) => l.trim() && !l.startsWith(';'));
+const lastPub = SQL.map((l, i) => (/\[:node-set "sql-analyst" \{/.test(l) && /:is :course/.test(l) ? i : -1)).filter((i) => i >= 0).pop();
+const topics = [...new Set(SQL.filter((l) => !/:is :/.test(l)).map((l) => (l.match(/\[\[:node-set "([^"]+)" \{[^\n]*:status :accepted/) || [])[1]).filter(Boolean))];
+const x = (n, ops) => `{:ev/id "x-${n}" :ev/ns "demo" :ev/actor "demo-author" :ev/ts 1756808000000 :ev/type :change :ops ${ops}}`;
+const EXTRA = [
+  x(1, '[[:node-set "o-where-de" {:concept-id "where" :kind :explanation :level :apprentice :locale "de" :origin :authored :text "DEUTSCHES MATERIAL" :is :object}]]'),
+  x(2, '[[:node-set "o-where-pro" {:concept-id "where" :kind :explanation :level :professional :locale "ru" :origin :authored :text "ПРОФИ-МАТЕРИАЛ" :is :object}]]'),
+  x(3, '[[:edge-set "window" :requires "where" {:provenance :authored}]]'),
+  ...topics.map((c, i) => x('q' + i, `[[:node-set "i-de-${c}" {:primary-concept-id "${c}" :level :apprentice :kind :single-choice :locale "de" :spec {:stem "DEUTSCHER STAMM" :options ["a" "b" "c"] :key 0} :is :item}]]`)),
+];
+const SEED = '[' + [...SQL.slice(0, lastPub), ...EXTRA, ...SQL.slice(lastPub)].join('\n') + ']';
+const whereStem = (SEED.match(/:primary-concept-id "where"[^\n]*?:locale "ru"[^\n]*?:stem "([^"]+)"/) || [])[1] || '';
+
 (async () => {
+  const app = await startApp();
+  await app.seed('demo', SEED);
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -21,7 +42,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     const orig = window.fetch.bind(window);
     window.__calls = []; window.__script = [];
     window.fetch = (url, opts) => {
-      if (String(url).includes('api.anthropic.com')) {
+      if (String(url).endsWith('api/llm')) {
         const body = JSON.parse(opts.body);
         window.__calls.push({ system: body.system, user: body.messages[0].content });
         // the link-judging step gets nothing to judge; everything else follows the script
@@ -42,18 +63,25 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     await page.type('.chat .composer textarea', q);
     await page.keyboard.press('Enter');
     for (let i = 0; i < 100 && (await page.$('.chat .msg-sys')) && (await text('.chat .msgs')).includes('…'); i++) await sleep(100);
-    await sleep(1200);
+    // a lookup may embed its query first (the local model, booting on the
+    // first one): wait for the calls the script answers, then until they stop
+    for (let i = 0; i < 300 && (await page.evaluate(() => window.__calls.length)) < script.length; i++) await sleep(100);
+    for (let i = 0, n = -1; i < 20; i++) {
+      const now = await page.evaluate(() => window.__calls.length);
+      if (now === n) break;
+      n = now;
+      await sleep(1500);
+    }
   };
 
   await page.goto(BASE, { waitUntil: 'networkidle0' });
   await page.evaluate(() => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
-    localStorage.setItem('loretile-llm-config', '{:preset :anthropic :shape :anthropic :url "https://api.anthropic.com/v1/messages" :model "test" :key "sk-test"}');
   });
-  await page.reload({ waitUntil: 'networkidle0' }); await sleep(400);
-  await page.click('.load-demo'); await sleep(1500);
-  await page.goto(BASE + '#/chat', { waitUntil: 'networkidle0' }); await sleep(400);
+  await page.goto(BASE + '#/chat', { waitUntil: 'networkidle0' });
+  await page.reload({ waitUntil: 'networkidle0' });
+  await app.loaded(page);
 
   // --- search, then open, then answer ----------------------------------------
   await say([
@@ -165,20 +193,6 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   // before the course's last publication: material in another language and above
   // the course's level, a German question, and a topic outside the course
   // that requires WHERE — none of it is the tutor's to read
-  await page.evaluate(() => {
-    // just before the course's LAST publication, so the pinned learner sees it all
-    const k = 'loretile-kg-log', s = loretileLog(), at = s.lastIndexOf('{:ev/id', s.lastIndexOf(':course {:id "sql-analyst"'));
-    const e = (n, rest) => '{:ev/id "x-' + n + '" :ev/ns "demo" :ev/actor "demo-author" :ev/ts 1756808000000 ' + rest + '} ';
-    const extra = e(1, ':ev/type :object-added :object {:id "o-where-de" :concept-id "where" :kind :explanation :level :apprentice :locale "de" :origin :authored :text "DEUTSCHES MATERIAL"}')
-      + e(2, ':ev/type :object-added :object {:id "o-where-pro" :concept-id "where" :kind :explanation :level :professional :locale "ru" :origin :authored :text "ПРОФИ-МАТЕРИАЛ"}')
-      + e(3, ':ev/type :edge-accepted :edge {:from "window" :to "where" :type :requires :provenance :authored}')
-      // a German question on EVERY topic, whichever one the tutor is on
-      + [...new Set([...s.matchAll(/:concept-accepted,? :concept \{:id "([^"]+)"/g)].map((m) => m[1]))].map((c, i) =>
-        e('q' + i, ':ev/type :item-added :item {:id "i-de-' + c + '" :primary-concept-id "' + c + '" :level :apprentice :kind :single-choice :locale "de" :spec {:stem "DEUTSCHER STAMM" :options ["a" "b" "c"] :key 0}}')
-        + e('a' + i, ':ev/type :item-accepted :id "i-de-' + c + '"')).join('');
-    if (at > 0) localStorage.setItem(k, s.slice(0, at) + extra + s.slice(at));
-  });
-  await page.reload({ waitUntil: 'networkidle0' }); await sleep(300);
   await page.goto(BASE + '#/learn/sql-analyst', { waitUntil: 'networkidle0' }); await sleep(500);
   await page.click('.learn .start'); await sleep(300);
   for (let i = 0; i < 25 && await page.$('.qcard:not(.done)'); i++) {   // any answers: we only need the plan
@@ -187,11 +201,6 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     await sleep(120);
   }
   const planBtns = await page.$$('.plan-card button.primary'); await planBtns[planBtns.length - 1].click(); await sleep(400);
-  const whereStem = await page.evaluate(() => {
-    const s = loretileLogs();
-    const m = s.match(/:primary-concept-id "where"[^\n]*?:stem "([^"]+)"/);
-    return m ? m[1] : '';
-  });
   await page.evaluate(() => { window.__script = [
     { tools: [{ name: 'open-node', args: { id: 'where' } }, { name: 'open-node', args: { id: 'window' } },
               { name: 'learner-gaps', args: { course: 'sql-analyst' } }] },
@@ -230,6 +239,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   check(lbl && !lbl.includes('О'.repeat(61)) && lbl.includes('О'.repeat(60) + '…'), 'the build-from-material label caps the model\'s goal at 60 characters');
 
   await browser.close();
+  await app.stop();
   console.log(failures ? 'TOOLS CHECK FAILED' : 'TOOLS CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

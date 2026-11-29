@@ -2,11 +2,11 @@
 // link them (requires) → cycle attempt is rejected → open popup (deep link) →
 // add 1 LO + 3 items → concept flips to «готова к публикации» → screenshots
 // at 1280 and 390 (review-new-UI rule).
-// Usage: serve public/ first, then: node test/editor-check.js [baseUrl]
+// Usage: node test/editor-check.js (it starts the server: test/lib/app.js)
 
 const puppeteer = require('puppeteer-core');
+const { startApp } = require('./lib/app');
 
-const BASE = process.argv[2] || 'http://localhost:8291';
 const CHROME = process.env.CHROME_BIN || '/usr/bin/google-chrome';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -17,6 +17,8 @@ const check = (ok, name) => {
 };
 
 (async () => {
+  const app = await startApp();
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: CHROME,
     headless: 'new',
@@ -27,6 +29,7 @@ const check = (ok, name) => {
   await page.goto(BASE, { waitUntil: 'networkidle0' });
   await page.evaluate(() => { localStorage.clear(); localStorage.setItem('loretile-locale', 'ru'); localStorage.setItem('loretile-tour-done','1'); localStorage.setItem('loretile-chat-tour-done','1'); localStorage.setItem('loretile-learn-tour-done','1'); });
   await page.reload({ waitUntil: 'networkidle0' });
+  await app.loaded(page);
 
   check(await page.$('header h1') !== null, 'boot: header renders');
 
@@ -47,7 +50,7 @@ const check = (ok, name) => {
     await page.type('.modal input', title);
     await page.type('.modal textarea', def);
     await page.click('.modal button.primary');
-    await sleep(120);
+    await page.waitForFunction(() => !document.querySelector('.modal input'), { timeout: 10000, polling: 50 });
   };
   await addConcept('SELECT: выборка', 'Как достать строки из таблицы');
   await addConcept('Фильтры WHERE', 'Как отобрать нужные строки');
@@ -80,8 +83,8 @@ const check = (ok, name) => {
   await page.click('.error button').catch(() => {});
 
   // -- deep link into a concept popup
-  const whereId = await page.evaluate(() => {
-    const evs = loretileLog();
+  const whereId = await page.evaluate(async () => {
+    const evs = await loretileLog();
     const m = evs.match(/:node-set "([^"]*where[^"]*)"/) || evs.match(/:node-set "(файл[^"]*)"/);
     return m ? m[1] : null;
   });
@@ -118,7 +121,7 @@ const check = (ok, name) => {
     await sleep(120);
   }
   check((await page.$$('.panel .item')).length === 3, 'three items added');
-  const first = await page.evaluate(() => loretileLog().split('{:ev/id').find((e) => e.includes('Вопрос про WHERE №1')) || '');
+  const first = await page.evaluate(async () => (await loretileLog()).split('{:ev/id').find((e) => e.includes('Вопрос про WHERE №1')) || '');
   check(/:options \["вариант А" "вариант Б"\]/.test(first) && /:key 1/.test(first) && !/""/.test(first.match(/:options \[[^\]]*\]/)[0]),
     'the marked option is the key; the empty third row is dropped');
 
@@ -183,6 +186,7 @@ const check = (ok, name) => {
   check((await page.$$('.edge-requires')).length === 0, 'its links went with it');
 
   await browser.close();
+  await app.stop();
   console.log(failures === 0 ? 'EDITOR CHECK OK' : 'EDITOR CHECK FAILED: ' + failures);
   process.exit(failures === 0 ? 0 : 1);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(2); });

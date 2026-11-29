@@ -4,15 +4,17 @@
 // links follow it (the direct writes keep nodes and edges together); after
 // the layout settles React's render agrees with them; a tap still selects.
 // Prints the frame rate (not asserted — the machine varies).
-// Usage: serve public/ on :8291; node test/scale-check.js
+// Usage: node test/scale-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
-const BASE = process.argv[2] || 'http://localhost:8291/';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const N = 400;
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
 
 (async () => {
+  const app = await startApp();
+  const BASE = app.base;
   const browser = await puppeteer.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', headless: 'new', args: ['--no-sandbox', '--disable-gpu'] });
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.log('PAGE ERROR', e.message));
@@ -21,13 +23,12 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   const ops = [];
   for (let i = 0; i < N; i++) ops.push(`[:node-set "n${i}" {:title "Узел ${i}"}]`);
   for (let i = 1; i < N; i++) ops.push(`[:edge-set "n${i}" :see-also "n${Math.floor(i / 2)}" {}]`);
-  const log = `[{:ev/id "e1" :ev/ns "demo" :ev/actor "t" :ev/ts 1 :ev/type :change :ops [${ops.join(' ')}]}]`;
-  await page.evaluateOnNewDocument((log) => {
+  await app.seed('demo', `[{:ev/id "e1" :ev/ns "demo" :ev/actor "t" :ev/ts 1 :ev/type :change :ops [${ops.join(' ')}]}]`);
+  await page.evaluateOnNewDocument(() => {
     if (sessionStorage.getItem('seeded')) return; sessionStorage.setItem('seeded', '1');
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
-    localStorage.setItem('loretile-kg-log', log);
-  }, log);
+  });
   await page.goto(BASE, { waitUntil: 'networkidle0' });
   await page.waitForFunction((n) => document.querySelectorAll('.node').length >= n, { timeout: 60000 }, N).catch(() => {});
   check(await page.evaluate(() => document.querySelectorAll('.node').length) === N, `all ${N} nodes are drawn`);
@@ -75,6 +76,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   check(await page.$('.node.selected') !== null, `a tap selects (${Date.now() - t0} ms)`);
 
   await browser.close();
+  await app.stop();
   console.log(failures ? 'SCALE CHECK FAILED' : 'SCALE CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

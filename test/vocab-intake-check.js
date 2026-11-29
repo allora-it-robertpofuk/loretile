@@ -4,13 +4,13 @@
 // — a relation brings its two types along, so the order of accepts does not
 // matter; reserved ids never become cards; a Turtle/edn file is read by code
 // (no model call); an ontology file dropped into a data graph is refused in words.
-// Usage: serve public/ first, then: node test/vocab-intake-check.js [baseUrl]
+// Usage: node test/vocab-intake-check.js (it starts the server: test/lib/app.js)
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const puppeteer = require('puppeteer-core');
 const G = require('./lib/graphs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -32,6 +32,8 @@ const REPLY = {
 const DREPLY = { ...REPLY, relations: [...REPLY.relations, { id: 'follows', label: 'идёт после', inverse: 'предшествует', from: 'process', to: 'process' }], ordering: 'follows' };
 
 (async () => {
+  const app = await startApp();
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -44,7 +46,7 @@ const DREPLY = { ...REPLY, relations: [...REPLY.relations, { id: 'follows', labe
     const orig = window.fetch.bind(window);
     window.__calls = []; window.__script = [];
     window.fetch = (url, opts) => {
-      if (String(url).includes('api.anthropic.com')) {
+      if (String(url).endsWith('api/llm')) {
         const body = JSON.parse(opts.body);
         window.__calls.push({ system: body.system, user: body.messages[0].content });
         const reply = window.__script.length > 1 ? window.__script.shift() : window.__script[0];
@@ -58,7 +60,6 @@ const DREPLY = { ...REPLY, relations: [...REPLY.relations, { id: 'follows', labe
   await page.evaluate(() => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
-    localStorage.setItem('loretile-llm-config', '{:preset :anthropic :shape :anthropic :url "https://api.anthropic.com/v1/messages" :model "test" :key "sk-test"}');
   });
   await page.reload({ waitUntil: 'networkidle0' }); await sleep(300);
 
@@ -211,6 +212,7 @@ const DREPLY = { ...REPLY, relations: [...REPLY.relations, { id: 'follows', labe
     '«it is an ontology»: the empty graph describes types now, and the file becomes cards without the model');
 
   await browser.close();
+  await app.stop();
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(failures ? 'VOCAB INTAKE CHECK FAILED' : 'VOCAB INTAKE CHECK OK');
   process.exit(failures ? 1 : 0);

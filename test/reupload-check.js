@@ -2,13 +2,13 @@
 // already in the graph is recognised, and each topic written from the old
 // version gets a «patch or material?» card. «Material» stales only that
 // topic's material; «patch» stales nothing; «separate document» asks nothing.
-// Usage: make engines; serve public/ on :8291; node test/reupload-check.js
+// Usage: node test/reupload-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
 const G = require('./lib/graphs');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -33,6 +33,8 @@ const other = path.join(dir, 'Посторонний файл.md');
 fs.writeFileSync(other, '# Посторонний\n\nТекст.\n');
 
 (async () => {
+  const app = await startApp({ demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -44,7 +46,7 @@ fs.writeFileSync(other, '# Посторонний\n\nТекст.\n');
   page.on('dialog', (d) => d.accept(d.type() === 'prompt' ? 'Чужой граф' : undefined));
   await page.setViewport({ width: 1280, height: 900 });
   const text = (sel) => page.$eval(sel, (e) => e.textContent).catch(() => '');
-  const log = () => page.evaluate(() => loretileLogs());
+  const log = () => page.evaluate(async () => (await loretileLog().catch(() => '')) || '');
   const upload = async (file) => {
     const input = await page.$('.chat-attach input[type=file]');
     await input.uploadFile(file);
@@ -62,7 +64,7 @@ fs.writeFileSync(other, '# Посторонний\n\nТекст.\n');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
   });
   await page.reload({ waitUntil: 'networkidle0' }); await sleep(400);
-  await page.click('.load-demo'); await sleep(1500);
+  await page.click('.load-demo'); await app.loaded(page);
   await page.goto(BASE + '#/chat', { waitUntil: 'networkidle0' }); await sleep(400);
 
   await upload(v2);
@@ -130,9 +132,11 @@ fs.writeFileSync(other, '# Посторонний\n\nТекст.\n');
   check(/В этой беседе есть неразобранные предложения для графа «[^»]+»/.test(await text('.chat .msgs')), 'attaching a file there is refused, pointing at «Открыть граф» or a new conversation');
   check(await page.$('.card-foreign') !== null && await page.$eval('.card-reversion .reversion-material', (b) => b.disabled),
     'and the other graph\'s cards stay unacceptable here');
-  check(!/:is :source/.test(await page.evaluate(() => loretileLog())), 'nothing was written into the new graph');
+  check(!/:is :source/.test(await log()), 'nothing was written into the new graph');
 
   await browser.close();
+
+  await app.stop();
   fs.rmSync(dir, { recursive: true, force: true });
   console.log(failures ? 'REUPLOAD CHECK FAILED' : 'REUPLOAD CHECK OK');
   process.exit(failures ? 1 : 0);

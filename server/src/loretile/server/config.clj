@@ -1,14 +1,13 @@
 (ns loretile.server.config
   "Every setting of the server, from one place: built-in defaults, then the
-   EDN file named by LORETILE_CONFIG (file:// or s3://), then the
+   EDN file named by LORETILE_CONFIG (a path or file://), then the
    environment. Each key path doubles as its environment name, Spring
    style: [:llm :token-ttl-ms] is LLM_TOKEN_TTL_MS. The file is re-read
    every [:config :reload-ms]; a file that cannot be read or does not fit
    the spec keeps the last good config."
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
-            [loretile.server.log :refer [log]]
-            [loretile.server.s3 :as s3])
+            [loretile.server.log :refer [log]])
   (:import (java.io File)
            (java.net URI)))
 
@@ -16,7 +15,8 @@
   [[[:server :port] :int 8080]
    [[:server :public-dir] :string "public"]
    [[:config :reload-ms] :int 10000]
-   [[:app :demos] :boolean true]
+   [[:app :demos] :boolean true]                ; the demo graphs, seeded once into an empty database
+   [[:app :demos-locale] :string "ru"]          ; … in this language (kg/demo/{slug}.{ru,de,en}.edn)
    [[:llm :url] :string nil]
    [[:llm :shape] :keyword :openai-compat]
    [[:llm :model] :string nil]
@@ -24,6 +24,7 @@
    [[:llm :embed-url] :string nil]
    [[:llm :embed-model] :string nil]
    [[:llm :embed-daily-tokens] :int 1000000]    ; the server embedder's cap (≈ chars/4), fails closed
+   [[:embed :local-model] :string "Xenova/paraphrase-multilingual-MiniLM-L12-v2"]
    [[:llm :timeout-ms] :int 300000]
    [[:llm :token] :string nil]
    [[:llm :token-provider] :symbol nil]
@@ -31,12 +32,8 @@
    [[:llm :token-ttl-ms] :int 3600000]
    [[:llm :auth-header] :string "Authorization"]
    [[:llm :auth-prefix] :string "Bearer "]
-   [[:merges :url] :string nil]
    [[:changesets :token] :string nil]            ; Bearer token to POST /api/changesets; none: posting is off (wiki/Changesets.md)
-   [[:graphs :url] :string nil]
-   [[:graphs :projection] :string nil]          ; SQLite file; default: projection.sqlite3 in the graphs dir (file://) or the temp dir
-   [[:aws :region] :string nil]
-   [[:aws :endpoint] :string nil]])
+   [[:graphs :url] :string "sqlite://data/loretile.sqlite3"]])   ; the event store and the projection (relative: the working dir)
 
 (defn env-name [path]
   (-> (str/join "_" (map name path)) (str/replace "-" "_") str/upper-case))
@@ -92,16 +89,12 @@
 (defn- read-source
   "{:text … :version …} when the file changed since `version`, :unchanged
    when it did not."
-  [loc version aws]
-  (if (str/starts-with? loc "s3://")
-    (let [{:keys [bucket key]} (s3/parse-url loc)
-          r (s3/get-object aws bucket key version)]
-      (if (= r :not-modified) :unchanged {:text (String. ^bytes (:bytes r) "UTF-8") :version (:etag r)}))
-    (let [f (local-file loc) stamp (.lastModified f)]
-      (cond
-        (not (.isFile f)) (throw (ex-info (str "No config file at " loc) {}))
-        (= stamp version) :unchanged
-        :else {:text (slurp f) :version stamp}))))
+  [loc version]
+  (let [f (local-file loc) stamp (.lastModified f)]
+    (cond
+      (not (.isFile f)) (throw (ex-info (str "No config file at " loc) {}))
+      (= stamp version) :unchanged
+      :else {:text (slurp f) :version stamp})))
 
 (defonce current (atom nil))
 (defonce ^:private version (atom nil))
@@ -114,8 +107,7 @@
   []
   (let [loc (location)
         env (System/getenv)
-        aws (:aws (build nil env))
-        r (when loc (read-source loc @version aws))]
+        r (when loc (read-source loc @version))]
     (when-not (= r :unchanged)
       (reset! version (:version r))
       (reset! current (build (some-> r :text edn/read-string) env))

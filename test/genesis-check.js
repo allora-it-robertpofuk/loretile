@@ -19,11 +19,11 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
 
 (async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'loretile-genesis-'));
-  const graphs = path.join(dir, 'graphs');
+  const db = path.join(dir, 'loretile.sqlite3');   // the events and the projection
   fs.writeFileSync(path.join(dir, 'config.edn'), `{:server {:port ${PORT}} :app {:demos false}}`);
   const cp = execFileSync('clojure', ['-Spath'], { cwd: SERVER }).toString().trim();
   const server = spawn('java', ['-cp', `${path.join(SERVER, 'src')}:${cp}`, 'clojure.main', '-m', 'loretile.server.main'], {
-    env: { ...process.env, LORETILE_CONFIG: 'file://' + path.join(dir, 'config.edn'), SERVER_PUBLIC_DIR: path.join(ROOT, 'public'), GRAPHS_URL: 'file://' + graphs },
+    env: { ...process.env, LORETILE_CONFIG: 'file://' + path.join(dir, 'config.edn'), SERVER_PUBLIC_DIR: path.join(ROOT, 'public'), GRAPHS_URL: 'sqlite://' + db },
     stdio: ['ignore', 'ignore', 'inherit'],
   });
   const genesis = (...args) => {
@@ -37,7 +37,6 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     let r = await fetch(BASE + 'api/graphs/src/events', { method: 'POST', headers: { 'content-type': 'application/edn' }, body: `{:after 0 :events [\n${demo}\n]}` });
     check(r.status === 200, 'the server keeps the SQL demo as graph src');
     await fetch(BASE + 'api/graphs/src/rows').then((x) => x.text());   // its projection is built
-    const db = path.join(graphs, 'projection.sqlite3');
 
     // the tool: read-only on the file, the log proven, posted as a new graph
     const out = path.join(dir, 'copy.log.edn');

@@ -1,9 +1,9 @@
 (ns loretile.store
-  "Client state: the event vector is the truth, the KG is a reaction over
-   its fold. Every graph's log lives in memory and is saved to IndexedDB
-   (wiki/Graph-Sync.md B2); the registry and small settings stay in
-   localStorage; export/import moves log.edn in and out of the git repo
-   (wiki/Authoring.md file layout)."
+  "Client state. The server holds every graph (wiki/Graph-Store.md § Backend
+   mode): a graph here is its SEED — the server's rows at its head — plus the
+   edits not yet confirmed. Nothing is folded or stored here but the registry
+   of graphs this device opened and small settings (localStorage);
+   export/import moves log.edn in and out of the git repo (wiki/Authoring.md)."
   (:require [cljs.reader :as reader]
             [clojure.string :as str]
             [reagent.core :as r]
@@ -11,28 +11,21 @@
             [loretile.agent-md :as export]
             [loretile.fold :as fold]
             [loretile.graph-rows :as graph-rows]
-            [loretile.graph-store :as gs]
             [loretile.ops :as ops]
             [loretile.profile :as profile]
             [loretile.rdf :as rdf]
             [loretile.schema :as schema]
             [loretile.turtle :as turtle]
-            [loretile.i18n :as i18n]
-            [goog.object :as gobj]))
+            [loretile.i18n :as i18n]))
 
-;; SEVERAL GRAPHS (wiki/Continuous-Learning.md §9): `events` is the graph
-;; you have open, `shelf` every other graph's log — all in memory, read once
-;; at boot. Each log is saved WHOLE to IndexedDB under its graph id
-;; (2026-11-20, wiki/Graph-Sync.md B2: localStorage's ~5 MB filled up). The
-;; old localStorage logs ("loretile-kg-log" = the open graph's working copy,
-;; "loretile-kg-log:{id}" = shelved ones) move over at boot — every boot, so
-;; a log put there (a check's seed) still opens.
-(def ^:private store-key "loretile-kg-log")
+;; SEVERAL GRAPHS (wiki/Continuous-Learning.md §9): `events` is the open
+;; graph's queue — its edits the server has not confirmed yet — and `shelf`
+;; every other graph's.
 (def ^:private graphs-key "loretile-graphs")     ; [{:id :title}]
 (def ^:private current-key "loretile-graph")     ; id of the open graph
 
 (defonce events (r/atom []))
-(defonce ^:private shelf (atom {}))   ; graph id -> log, every graph but the open one
+(defonce ^:private shelf (atom {}))   ; graph id -> its queue, every graph but the open one
 (defonce graphs (r/atom []))
 (defonce current (r/atom "demo"))
 (defonce last-error (r/atom nil))
@@ -45,23 +38,14 @@
 (defn- appended! [gid e] (if @held (swap! held conj gid) (some-> @on-append (apply [gid e]))))
 (declare import-edn! read-log sync-bound! load-registry! kg-of)
 
-;; the fold is pure, so it is cached on the identity of the event vector:
-;; renders call (kg) many times a frame, and every call re-folded the whole
-;; log — at ~1000 events (business dogfood 2026-10-15) one accept took
-;; ~3.5 s. The deref stays, so a render still re-runs when events change.
 ;; AS-OF VIEW (2026-10-31): {:valid ms :recorded ms} or nil. While set, EVERY
-;; reader of `kg` sees the graph as it stood then (fold/events-as-of) and
-;; `append!` refuses — the past is for looking at. Never persisted: a reload
-;; is back at HEAD.
+;; reader of `kg` sees the graph as it stood then (the server folds it) and
+;; `append!` refuses — the past is for looking at. Never persisted.
 (defonce as-of (r/atom nil))
 
-;; BACKEND MODE, step 2 (wiki/Graph-Store.md § Backend mode, the clean way):
-;; the server holds every log; this browser keeps NONE. A graph here is a
-;; SEED — the graph as the server's rows give it at its head — plus a SUFFIX
-;; in `events` / `shelf`: the events since (this session's edits, others'
-;; pulled). Nothing is read from or written to IndexedDB (server-first:
-;; unconfirmed is unsaved). `remote?` is set by loretile.sync before `load!`.
-(defonce remote? (atom false))
+;; THE SERVER'S GRAPHS (wiki/Graph-Store.md § Backend mode): a graph here is a
+;; SEED — the graph as the server's rows give it at its head — plus its queue
+;; in `events` / `shelf`. Server-first: unconfirmed is unsaved.
 (defonce seeds (r/atom {}))       ; gid → {:kg :head :last-id} — the server's graph at its head
 (defonce views (r/atom {}))       ; [gid as-of] → the graph as it stood, folded by the server
 ;; hooks loretile.sync fills (it requires this namespace, not the other way):
@@ -69,61 +53,27 @@
 (defonce fetch-log (atom nil))    ; gid → promise of its whole log, from the server
 
 (defn after!
-  "`f` on a write's answer `r`: at once for a value (local mode), when it
-   resolves for a promise (backend mode — the server answers). What `f`
-   returns, or a promise of it."
+  "`f` on a write's answer `r`: at once for a value (a refusal at the door),
+   when it resolves for a promise (the server answers). What `f` returns, or
+   a promise of it."
   [r f]
   (if (p/promise? r) (p/then r f) (f r)))
 
 (defn after-all!
   "`f` on the answers `rs` of several writes (in order): at once when every
-   one is a value, when all resolve when any is a promise (backend mode)."
+   one is a value, when all resolve when any is a promise."
   [rs f]
   (let [rs (vec rs)]
     (if (some p/promise? rs) (p/then (p/all rs) f) (f rs))))
 
-(defonce ^:private kg-cache (atom [nil nil nil]))
-(defn- grew?
-  "Is `new` the log `old` with events appended — the same events, by
-   identity, in front? (A persistent vector conj keeps them.)"
-  [old new]
-  (and old (< (count old) (count new))
-       (let [n (count old)] (and (pos? n) (identical? (nth old (dec n)) (nth new (dec n)))
-                                 (identical? (nth old 0) (nth new 0))))))
+;; this session's stored edits with the graph just before each — what undo reads:
+;; {:graph id :by [[event kg-before] …]}, the last 50
+(defonce ^:private befores (atom nil))
 
-;; the deltas of the events the incremental fold just applied, by event — the
-;; browser's projection (graph_local) writes them as rows instead of folding
-;; a second copy of the graph: {:graph id :items [[event delta heads-before] …]}
-(defonce ^:private befores (atom nil))   ; {:graph id :by [[event kg-before] …]} — the last 50 appends
-
-(declare remote-kg)
-
-(defn kg []
-  (if @remote? (remote-kg) (let [evs @events at @as-of [k a v] @kg-cache]
-    (cond
-      (and (identical? k evs) (= a at)) v
-      ;; an append (wiki/Graph-Store.md): fold only the new events onto the
-      ;; graph already folded — a whole refold per edit took seconds at 40k
-      (and (nil? at) (nil? a) (grew? k evs))
-      (let [[v items] (reduce (fn [[g items] e]
-                                (let [d (fold/delta (fold/map-reader g) e)]
-                                  ;; [event delta heads-before graph-before]
-                                  [(fold/apply-delta g d) (conj items [e d (select-keys g [:graph :profile :ontology :ontology-graph? :authors :owner]) g])]))
-                              [v []] (subvec evs (count k)))]
-        ;; the graph just before each of the last 50 edits — what undo reads
-        ;; (refolding the log up to the event took seconds at 40k)
-        (swap! befores (fn [m] {:graph @current
-                                :by (vec (take-last 50 (into (if (= (:graph m) @current) (:by m) [])
-                                                             (map (fn [[e _ _ g]] [e g]) items))))}))
-        (reset! kg-cache [evs at v])
-        v)
-      :else
-      (let [v (fold/kg (fold/events-as-of evs at))] (reset! kg-cache [evs at v]) v)))))
-
-(defn- remote-kg
-  "Backend mode: the open graph is its seed — the server's rows, kept up to
-   date by the rows the server sends back (`apply-rows!`). Nothing is folded
-   here (wiki/Graph-Store.md § Backend mode, step 3): an edit shows once the
+(defn kg
+  "The open graph: its seed — the server's rows, kept up to date by the rows
+   the server sends back (`apply-rows!`). Nothing is folded here
+   (wiki/Graph-Store.md § Backend mode, step 3): an edit shows once the
    server stored it. Empty while the seed is on its way (`loading?`); the
    past view is the server's fold of it (`views`), HEAD until that arrives."
   []
@@ -132,22 +82,14 @@
     (if at (or (get @views [gid at]) head) head)))
 
 (defn loading?
-  "Backend mode: is the open graph's seed still on its way?"
+  "Is the open graph's seed still on its way?"
   []
-  (and @remote? (nil? (get @seeds @current))))
+  (nil? (get @seeds @current)))
 
 (defn view-pending?
-  "Backend mode: is the past view asked of the server and not yet here?"
+  "Is the past view asked of the server and not yet here?"
   []
-  (boolean (and @remote? @as-of (nil? (get @views [@current @as-of])))))
-
-(defn seed-kg!
-  "The open graph's log `evs` folds to `g` — built from the projection's rows
-   at boot (wiki/Graph-Store.md), so the first render does not refold it.
-   Later appends fold on top as usual."
-  [evs g]
-  (boolean (when (and (identical? evs @events) (not (identical? evs (first @kg-cache))))
-             (reset! kg-cache [evs nil g]))))
+  (boolean (and @as-of (nil? (get @views [@current @as-of])))))
 
 (defn locale-for-new
   "The locale new content in the open graph is stamped with: the graph's own
@@ -171,185 +113,34 @@
          (reset! last-error {:error :storage-full :detail k})
          false)))
 
-;; --- the logs in IndexedDB ------------------------------------------------------
-
-(defonce ^:private db (atom nil))
-;; other tabs of this origin hear which graph's log was saved and re-read it
-(defonce ^:private tabs (when (exists? js/BroadcastChannel) (js/BroadcastChannel. "loretile-logs")))
-
-(defn- idb-open []
-  (js/Promise.
-   (fn [ok no]
-     ;; version 2: an "aside" store for logs in the old event format; version 3
-     ;; (wiki/Graph-Store.md): "events", ONE RECORD PER EVENT keyed [graph seq] —
-     ;; an edit writes its event, not the whole log (tens of MB at 40k topics).
-     ;; "logs" (a whole log per graph) is read once more and moved over
-     (let [r (.open js/indexedDB "loretile" 3)]
-       (set! (.-onupgradeneeded r)
-             (fn [] (let [d (.-result r)]
-                      (doseq [st ["logs" "aside" "events"]]
-                        (when-not (.contains (.-objectStoreNames d) st) (.createObjectStore d st))))))
-       (set! (.-onsuccess r) #(ok (.-result r)))
-       (set! (.-onerror r) #(no (.-error r)))))))
-
-(defn- graph-range [gid] (js/IDBKeyRange.bound #js [gid 0] #js [gid js/Infinity]))
-
-;; what "events" holds per graph: [count last-id] — a save of a log that only
-;; grew writes the new events; any other log is rewritten whole
-(defonce ^:private saved (atom {}))
-(declare read-event)
-
-(defn- idb-read
-  "Promise of {graph id → log}: every log, or just `gid`'s — the per-event
-   records, plus any whole log still in the old \"logs\" store (`:legacy`
-   lists those graph ids, to move over)."
-  ([] (idb-read nil))
-  ([gid]
-   (js/Promise.
-    (fn [ok no]
-      (let [tx (.transaction @db #js ["events" "logs"] "readonly")
-            ev (.objectStore tx "events")
-            lg (.objectStore tx "logs")
-            eks (if gid (.getAllKeys ev (graph-range gid)) (.getAllKeys ev))
-            evs (if gid (.getAll ev (graph-range gid)) (.getAll ev))
-            lks (if gid (.getAllKeys lg gid) (.getAllKeys lg))
-            lvs (if gid (.getAll lg gid) (.getAll lg))]
-        (set! (.-onerror tx) #(no (.-error tx)))
-        (set! (.-oncomplete tx)
-              (fn []
-                (let [per (reduce (fn [m [k v]]
-                                    (let [g (aget k 0)]
-                                      (update m g (fnil conj []) (try (read-event v) (catch :default _ nil)))))
-                                  {} (map vector (.-result eks) (.-result evs)))
-                      per (into {} (map (fn [[g es]] [g (vec (remove nil? es))])) per)
-                      legacy (into {} (keep (fn [[k v]] (when-not (contains? per k)
-                                                          [k (try (reader/read-string v) (catch :default _ []))])))
-                                   (map vector (.-result lks) (.-result lvs)))]
-                  (doseq [[g es] per] (swap! saved assoc g [(count es) (:ev/id (peek es))]))
-                  ;; graphs still holding EDN records: rewritten as JSON once, after boot
-                  (ok (with-meta (merge per legacy)
-                        {:legacy (set (keys legacy))
-                         :edn (set (keep (fn [[k v]] (when-not (str/starts-with? v "{\"") (aget k 0)))
-                                         (map vector (.-result eks) (.-result evs))))}))))))))))
-
-(defn- read-event
-  "One stored event: tagged JSON (since 2026-11-24 — parsed natively, ~2.5×
-   faster than EDN at boot for a 40k-topic log), or EDN written before."
-  [s]
-  (if (str/starts-with? s "{\"") (gs/<-json s) (reader/read-string s)))
-
-;; a graph's log GENERATION: changed by every whole rewrite (an import, a
-;; replaced log — the same ids may now say other things), never by an append.
-;; The projection stamps it, and rebuilds when it changed (wiki/Graph-Store.md)
-(def ^:private gen-key "loretile-log-gen")
-(defonce ^:private gens (atom (read-ls gen-key {})))
-(defn log-gen [gid] (get @gens gid ""))
-
-(defn- write-log!
-  "Into transaction `tx`: graph `gid`'s log `evs` — only the events past what
-   is saved when the log grew, all of it otherwise (a new generation, unless
-   `same-content?`: only the format changes)."
-  [^js tx gid evs & [same-content?]]
-  (let [st (.objectStore tx "events")
-        [n last-id] (get @saved gid)
-        grew? (and n (<= n (count evs)) (or (zero? n) (= last-id (:ev/id (nth evs (dec n))))))
-        from (if grew? n 0)]
-    (when-not (or grew? same-content?)
-      (swap! gens assoc gid (str (random-uuid)))
-      (write! gen-key (pr-str @gens)))
-    (when-not grew? (.delete st (graph-range gid)))
-    (doseq [i (range from (count evs))]
-      (.put st (gs/->json (nth evs i)) #js [gid i]))
-    (.delete (.objectStore tx "logs") gid)
-    (swap! saved assoc gid [(count evs) (some-> (peek evs) :ev/id)])))
-
-(defn- save-log!
-  "Save graph `gid`'s log (its new events, when it only grew). false when
-   storage refuses at once (no database, a full disk reported
-   synchronously) — the edit is then refused; a refusal that arrives later
-   raises the banner, and the log stays in memory, so the next save writes
-   it whole again."
-  [gid evs]
-  ;; a refused or aborted transaction wrote NOTHING: what was saved before
-  ;; still is — forgetting it would force a whole rewrite at the next save
-  (let [prev (get @saved gid)
-        fail! #(do (swap! saved (fn [m] (if prev (assoc m gid prev) (dissoc m gid))))
-                   (reset! last-error {:error :storage-full :detail gid}))]
-    (try
-      (let [tx (.transaction @db #js ["events" "logs"] "readwrite")]
-        (write-log! tx gid evs)
-        (set! (.-oncomplete tx) #(some-> tabs (.postMessage gid)))
-        (set! (.-onabort tx) fail!)
-        true)
-      (catch :default _ (fail!) false))))
-
-(defn- idb-put-all
-  "Promise, resolved once every log of {gid → log} is stored (one transaction)."
-  [logs & [same-content?]]
-  (js/Promise.
-   (fn [ok no]
-     (let [tx (.transaction @db #js ["events" "logs"] "readwrite")]
-       (doseq [[gid evs] logs] (swap! saved dissoc gid) (write-log! tx gid evs same-content?))
-       (set! (.-oncomplete tx) ok)
-       (set! (.-onabort tx) #(no (.-error tx)))))))
-
-(defn- old-format?
-  "A log written before every event was a `change` (the learning slice,
-   2026-11-20) — not read any more (Denis: no backward compatibility)."
-  [evs]
-  (boolean (some #(not= :change (:ev/type %)) evs)))
-
-(defn- set-aside!
-  "Old-format logs leave the graph list: kept whole in the \"aside\" store
-   (an insurance, never read), removed from the logs."
-  [logs]
-  (try
-    (let [tx (.transaction @db #js ["aside" "logs" "events"] "readwrite")]
-      (doseq [[gid evs] logs]
-        (.put (.objectStore tx "aside") (pr-str evs) gid)
-        (.delete (.objectStore tx "logs") gid)
-        (.delete (.objectStore tx "events") (graph-range gid))
-        (swap! saved dissoc gid)))
-    (catch :default _ nil)))
-
-(defn- drop-log! [gid]
-  (swap! saved dissoc gid)
-  (swap! seeds dissoc gid)
-  (try (let [tx (.transaction @db #js ["logs" "events"] "readwrite")]
-         (.delete (.objectStore tx "logs") gid)
-         (.delete (.objectStore tx "events") (graph-range gid)))
-       (catch :default _ nil)))
-
-(defn- persist! [] (or @remote? (save-log! @current @events)))
-
 (defn- persist-registry! []
   (and (write! graphs-key (pr-str @graphs))
        (write! current-key (pr-str @current))))
 
 (defn- shelve! [id evs]
   (swap! shelf assoc id evs)
-  (or @remote? (save-log! id evs)))
+  true)
 
 (defn graph-events
-  "The log of any graph, open or shelved — in backend mode only its QUEUE:
-   the edits not yet stored by the server, which holds everything else."
+  "Any graph's QUEUE, open or shelved: the edits not yet stored by the
+   server, which holds everything else."
   [id]
   (if (= id @current) @events (get @shelf id [])))
 
 (defn seed!
-  "Backend mode: graph `gid` as the server's rows give it at event `head`.
+  "Graph `gid` as the server's rows give it at event `head`.
    Rows are state, not events: a later `apply-rows!` over it changes nothing twice."
   [gid g head last-id]
   (swap! seeds assoc gid {:kg g :head head :last-id last-id})
   true)
 
 (defn- seed-new!
-  "Backend mode: a graph made here, not yet on the server — empty, at head 0."
+  "A graph made here, not yet on the server — empty, at head 0."
   [gid]
-  (when @remote? (swap! seeds assoc gid {:kg fold/empty-kg :head 0 :last-id nil})))
+  (swap! seeds assoc gid {:kg fold/empty-kg :head 0 :last-id nil}))
 
 (defn seed-head
-  "Backend mode: the server event its seed stands at (0: a graph made here)."
+  "The server event its seed stands at (0: a graph made here)."
   [gid]
   (or (:head (get @seeds gid)) 0))
 
@@ -358,88 +149,29 @@
   [gid]
   (or (:ev/id (peek (graph-events gid))) (:last-id (get @seeds gid))))
 
-;; the checks read logs here (they used to read localStorage)
-(gobj/set js/window "loretileLog" (fn [id] (pr-str (graph-events (or id @current)))))
-(gobj/set js/window "loretileLogs" (fn [] (str/join "\n" (map pr-str (cons @events (vals @shelf))))))
 
 (defn graph-title [id]
   (or (:title (first (filter #(= id (:id %)) @graphs))) id))
 
-(defn- ls-logs
-  "The logs still in localStorage: {graph id → log}, the working copy under
-   the open graph's id, and the localStorage keys they came from."
-  [cur]
-  (let [ks (for [i (range (.-length js/localStorage))
-                 :let [k (.key js/localStorage i)]
-                 :when (or (= k store-key) (= k "tessella-kg-log") (str/starts-with? k (str store-key ":")))]
-             k)]
-    {:keys (vec ks)
-     :logs (into {} (keep (fn [k]
-                            (when-let [evs (try (reader/read-string (js/localStorage.getItem k)) (catch :default _ nil))]
-                              [(if (str/starts-with? k (str store-key ":")) (subs k (inc (count store-key))) cur) evs])))
-                 ;; the pre-rename key loses to the current one
-                 (sort-by #(= % store-key) ks))}))
-
 (defn load!
-  "Read every log (IndexedDB, then whatever localStorage still holds — it
-   wins, and moves over), then the registry. A promise; the app renders
-   after it. When IndexedDB cannot open, the localStorage logs are read and
-   KEPT, and every edit is refused with the storage banner — never lost."
+  "The registry of graphs this device opened. A promise; the app renders
+   after it, the open graph's seed comes from the server (sync/boot-kg!)."
   []
-  (if @remote?
-    ;; backend mode: no log on this device — the registry, then the open
-    ;; graph's seed from the server (sync/boot-kg!)
-    (do (load-registry! #{}) (js/Promise.resolve nil))
-  (let [cur (read-ls current-key "demo")
-        ;; `ls-keys`, never `keys`: a local named keys shadowed clojure.core/keys below
-        {ls-keys :keys logs :logs} (ls-logs cur)]
-    (-> (idb-open)
-        (.then (fn [d] (reset! db d) (idb-read)))
-        (.then (fn [stored]
-                 ;; localStorage's copies go only once IndexedDB has them; a whole
-                 ;; log still in the old "logs" store becomes per-event records
-                 (-> (idb-put-all (merge (select-keys stored (:legacy (meta stored))) logs))
-                     (.then #(doseq [k ls-keys] (js/localStorage.removeItem k)))
-                     (.catch #(reset! last-error {:error :storage-full :detail "indexeddb"}))
-                     (.then (constantly (merge stored logs))))))
-        (.catch (fn [_] (reset! last-error {:error :storage-full :detail "indexeddb"}) logs))
-        (.then (fn [all]
-                 ;; logs stored as EDN (before 2026-11-24): rewritten as tagged JSON
-                 ;; once the app is up — the next boot parses natively
-                 (when-let [edn (seq (:edn (meta all)))]
-                   (js/setTimeout #(-> (idb-put-all (select-keys all edn) true) (.catch (fn [_] nil))) 20000))
-                 (let [old (into {} (filter (comp old-format? val)) all)
-                       all (apply dissoc all (keys old))]
-                   (when (seq old)
-                     (when @db (set-aside! old))
-                     (reset! last-error {:error :old-format :detail (count old)}))
-                   (reset! shelf (dissoc all cur))
-                   (reset! events (vec (get all cur [])))
-                   (load-registry! (set (keys old)))
-                   ;; the registry may open ANOTHER graph (the saved one was set
-                   ;; aside, or is unknown): its log becomes the working copy —
-                   ;; keeping the old one would save it over that graph's log
-                   (when (not= cur @current)
-                     (reset! events (vec (get @shelf @current [])))
-                     (swap! shelf dissoc @current)))))))))
+  (load-registry!)
+  (js/Promise.resolve nil))
 
-(defn- load-registry! [gone]
-  ;; migration: a pre-multi-graph install has a working copy and no
-  ;; registry — it becomes the first graph, keeping its id so the ev/ns
-  ;; already stamped on its events still matches
-  (let [reg (some->> (read-ls graphs-key nil) (remove #(gone (:id %))) vec)
+(defonce ^{:doc "Is this the device's first visit (no registry yet)? The app then opens the Graphs view."}
+  first-visit? (atom false))
+
+(defn- load-registry! []
+  (let [reg (some->> (read-ls graphs-key nil) vec)
         gs (or (not-empty reg) [{:id "demo" :title (i18n/t :ui/graph-first)}])
         cur (read-ls current-key "demo")]
-    ;; a `current` outside the registry made the open graph invisible to the
-    ;; catalog and unreachable from the drawer. Its log is the working copy:
-    ;; register it back — relabeling it as the first graph meant the next
-    ;; switch shelved it over that graph's own log (review 2026-10-16 A15)
-    (let [known? (some #(= cur (:id %)) gs)
-          orphan? (and (not known?) (string? cur) (seq cur) (seq @events))
-          gs (cond-> gs orphan? (conj {:id cur :title (i18n/t :ui/graph-recovered)}))]
-      (reset! graphs gs)
-      (reset! current (if (or known? orphan?) cur (:id (first gs))))
-      (when (or orphan? (empty? reg) (seq gone)) (persist-registry!)))))
+    (reset! graphs gs)
+    (reset! current (if (some #(= cur (:id %)) gs) cur (:id (first gs))))
+    (when (empty? reg)
+      (reset! first-visit? true)
+      (persist-registry!))))
 
 (defn watch-other-tabs!
   "Two tabs share one origin and one storage. Without this they overwrite
@@ -460,18 +192,9 @@
              (swap! shelf assoc @current @events)
              (reset! current other)
              (reset! events (get @shelf other []))
-             (when (and @remote? (nil? (get @seeds other))) (some-> @fetch-seed (apply [other])))
+             (when (nil? (get @seeds other)) (some-> @fetch-seed (apply [other])))
              (reset! last-error {:error :graph-switched-elsewhere :detail other})))
-         :else nil))))
-  ;; a log another tab saved: read it again
-  (some-> tabs (.addEventListener "message"
-                                  (fn [^js e]
-                                    (let [gid (.-data e)]
-                                      (.then (idb-read gid)
-                                             (fn [m] (when-let [evs (get m gid)]
-                                                       (if (= gid @current)
-                                                         (when (not= evs @events) (reset! events evs))
-                                                         (swap! shelf assoc gid evs))))))))))
+         :else nil)))))
 
 (defn- open!
   "Make graph `id` with log `evs` the open one, the registry becoming `gs`:
@@ -483,10 +206,10 @@
   [id evs gs]
   (let [old-id @current old-evs @events old-gs @graphs]
     (reset! current id) (reset! events evs) (reset! graphs gs)
-    (or (and (persist!) (persist-registry!))
+    (or (persist-registry!)
         (let [err @last-error]
           (reset! current old-id) (reset! events old-evs) (reset! graphs old-gs)
-          (persist!) (persist-registry!)
+          (persist-registry!)
           (reset! last-error err)
           false))))
 
@@ -496,7 +219,7 @@
   [id]
   (let [ok (and (not= id @current) (shelve! @current @events)
                 (open! id (get @shelf id []) @graphs))]
-    (when (and ok @remote? (nil? (get @seeds id))) (some-> @fetch-seed (apply [id])))
+    (when (and ok (nil? (get @seeds id))) (some-> @fetch-seed (apply [id])))
     ok))
 
 (declare append!)
@@ -567,7 +290,7 @@
   (when (not= id @current)
     (swap! graphs (fn [gs] (vec (remove #(= id (:id %)) gs))))
     (swap! shelf dissoc id)
-    (drop-log! id)
+    (swap! seeds dissoc id)
     (persist-registry!)))
 
 (defn graph-kgs
@@ -579,18 +302,12 @@
   ;; every call, and the open one in the past view — cache by log if either
   ;; ever shows up. Atoms read HERE, never inside the lazy `for` (a render
   ;; that realised it later would not subscribe to them).
-  (if @remote?
-    ;; backend mode: a graph whose seed has not come yet is left out and asked for
-    (let [cur @current head (kg) sd @seeds]
-      (keep (fn [g] (cond (= (:id g) cur) (assoc g :kg head)
-                          (get sd (:id g)) (assoc g :kg (:kg (get sd (:id g))))
-                          :else (do (some-> @fetch-seed (apply [(:id g)])) nil)))
-            @graphs))
-  (let [cur @current open-evs @events head (when (nil? @as-of) (kg)) shelved @shelf]
-    (for [g @graphs]
-      (assoc g :kg (cond (and head (= (:id g) cur)) head
-                         (= (:id g) cur) (fold/kg open-evs)
-                         :else (fold/kg (get shelved (:id g) []))))))))
+  ;; a graph whose seed has not come yet is left out and asked for
+  (let [cur @current head (kg) sd @seeds]
+    (keep (fn [g] (cond (= (:id g) cur) (assoc g :kg head)
+                        (get sd (:id g)) (assoc g :kg (:kg (get sd (:id g))))
+                        :else (do (some-> @fetch-seed (apply [(:id g)])) nil)))
+          @graphs)))
 
 (defn find-course
   "Which graph holds this course? Returns {:id :title :kg :course} or nil.
@@ -654,46 +371,16 @@
 (declare remote-append!)
 
 (defn append!
-  "Guard at the door, then append + persist. Returns nil on success,
-   the guard error otherwise (the UI shows it). Backend mode: a PROMISE of
-   that answer, the server's (`remote-append!`) — read it with `after!`."
+  "An edit of the open graph, sent to the server (`remote-append!`): a
+   PROMISE of its answer — nil once stored, the refusal otherwise; read it
+   with `after!`. A refusal at the door (the past view) is a value."
   [e]
   (cond
     @as-of (do (reset! last-error {:error :past-view}) @last-error)
-    @remote? (do (when-not (naming? e) (name-author!))
-                 (remote-append! @current e))
-    :else
-  (do
-  (when-not (naming? e) (name-author!))
-  ;; the device's id is kept from its first change on
-  (when (nil? (read-ls author-key nil)) (write! author-key (pr-str @author)))
-  (let [e (cond-> (merge {:ev/id (str (random-uuid)) :ev/ns @current
-                          :ev/actor (:id @author) :ev/ts (js/Date.now)} e)
-            ;; an event that brought its own clock (a merge file) is RECORDED
-            ;; now — the second clock of the bitemporal cut (fold/events-as-of)
-            (and (:ev/ts e) (not (:ev/recorded e))) (assoc :ev/recorded (js/Date.now)))]
-    (if-let [err (if (loading?) {:error :not-loaded :detail @current} (fold/guard (kg) e))]
-      (do (reset! last-error err) err)
-      (do (swap! events conj e)
-          ;; a refused write is NOT a save: the event leaves memory again and
-          ;; the storage error stays in the banner — clearing it here showed
-          ;; «saved» for work that was gone on reload (review 2026-10-16 A1)
-          (if (persist!)
-            (do (reset! last-error nil)
-                (appended! @current e)
-                ;; an edit undo can reverse goes on this graph's stack; a fresh
-                ;; edit forgets what was undone (redo only follows undo)
-                ;; never the author's naming: its reverse names others (or
-                ;; nothing), which the guard refuses — undo stuck there for good
-                (when (and (not @replaying?) (fold/undoable? e) (not (naming? e)))
-                  (swap! undo-stack update @current (fnil conj []) (:ev/id e))
-                  (swap! redo-stack dissoc @current))
-                ;; an ontology graph's change flows into the graphs bound to it
-                (when (:ontology-graph? (kg)) (sync-bound! @current))
-                nil)
-            (do (swap! events pop) @last-error))))))))
+    :else (do (when-not (naming? e) (name-author!))
+              (remote-append! @current e))))
 
-;; --- backend mode, step 3: the server folds, this browser applies its rows ------
+;; --- the server folds, this browser applies its rows ---------------------------
 ;; An edit is checked for its shape, queued (`events` / `shelf`) and sent
 ;; (sync); its promise answers once the server stored it and the rows it sent
 ;; back are in the graph (`apply-rows!`) — or with the refusal.
@@ -719,7 +406,7 @@
                   (appended! gid e))))))
 
 (defn apply-rows!
-  "Backend mode: the rows the server sent (projection/delta-since) onto graph
+  "The rows the server sent (projection/delta-since) onto graph
    `gid`'s seed — its graph without a fold here. `stored` = the ids of this
    browser's edits they carry: those leave the queue, go on the undo stack
    (with the graph just before them) and their promises answer nil."
@@ -743,14 +430,14 @@
       (when (:ontology-graph? after) (sync-bound! gid)))))
 
 (defn refused!
-  "Backend mode: the server refused edit `id` of graph `gid` with `err`: it
+  "The server refused edit `id` of graph `gid` with `err`: it
    leaves the queue and its promise answers the refusal."
   [gid id err]
   (queue! gid (fn [q] (vec (remove #(= id (:ev/id %)) q))))
   (when-let [{:keys [ok]} (get @pending id)] (swap! pending dissoc id) (ok err)))
 
 (defn dropped!
-  "Backend mode: edits `ids` of graph `gid` were taken back (the server out
+  "Edits `ids` of graph `gid` were taken back (the server out
    of reach): out of the queue, their promises answering `err`."
   [gid ids err]
   (let [gone (set ids)]
@@ -782,38 +469,45 @@
   (merge {:ev/id (str (random-uuid)) :ev/ns gid :ev/actor (:id @author) :ev/ts (js/Date.now)} e))
 
 (defn- append-to-log!
-  "Guard and append one event to ANY graph's log, open or shelved. nil on
-   success, the guard error otherwise (or false when storage refused)."
+  "One event for ANY graph, open or shelved, sent to the server: a promise
+   of its answer (`remote-append!`)."
   [gid e]
-  (if @remote?
-    (remote-append! gid e)
-  (let [evs (graph-events gid)]
-    ;; the open graph is already folded (`kg`, outside the past view): a
-    ;; refold per write held a rename of a 40k graph seconds
-    (or (fold/guard (if (and (= gid @current) (nil? @as-of)) (kg) (kg-of gid)) e)
-        (let [evs (conj evs e)
-              err (if (= gid @current)
-                    (do (reset! events evs) (when-not (persist!) (swap! events pop) false))
-                    (when-not (shelve! gid evs) false))]
-          (when (nil? err) (appended! gid e))
-          err)))))
+  (remote-append! gid e))
 
-(defn rename-graph!
-  "The registry row and the graph's own `:title` property (it travels with
-   the log, so a server and other browsers see the new name)."
-  [id title]
-  (swap! graphs (fn [gs] (mapv #(if (= id (:id %)) (assoc % :title title) %) gs)))
-  (append-to-log! id (stamp id {:ev/type :change :ops [[:graph-set {:title title}]]}))
-  (persist-registry!))
+(defn- set-graph-props!
+  "Graph properties `props` of graph `id`, open or not, on its registry row
+   and in its log (they travel with it: the server and other browsers see
+   them). A graph not held here has its seed fetched first — the server takes
+   edits only for a graph this browser holds. A refusal, or a server out of
+   reach, puts the row back and says so. A promise of the server's answer."
+  [id props]
+  (let [row (some #(when (= id (:id %)) %) @graphs)
+        set-row! (fn [f] (swap! graphs (fn [gs] (mapv #(if (= id (:id %)) (f %) %) gs))) (persist-registry!))
+        ;; refused or out of reach: the row says again what the server holds
+        undo! (fn [err]
+                (set-row! (fn [g] (reduce (fn [g k] (if (contains? row k) (assoc g k (get row k)) (dissoc g k))) g (keys props))))
+                (reset! last-error err)
+                err)]
+    (set-row! #(merge % props))
+    (-> (p/let [_ (when (nil? (get @seeds id)) (some-> @fetch-seed (apply [id])))]
+          (append-to-log! id (stamp id {:ev/type :change :ops [[:graph-set props]]})))
+        (p/then #(some-> % undo!))
+        (p/catch (fn [_] (undo! {:error :server-unreachable :detail 0}))))))
+
+(defn rename-graph! [id title] (set-graph-props! id {:title title}))
+
+(defn archive-graph!
+  "Archived (true) or back (false): an archived graph is out of the Graphs
+   view's list, kept whole on the server. A promise of the server's answer."
+  [id archived?]
+  (set-graph-props! id {:archived archived?}))
 
 (defn replace-log!
-  "Put a graph's whole log, open or shelved — what sync does when others'
-   events are laid in. true when written."
+  "Put a graph's whole queue, open or shelved — what sync does when it takes
+   edits back. true."
   [gid evs]
   (if (= gid @current)
-    (let [before @events]
-      (reset! events (vec evs))
-      (or (persist!) (do (reset! events before) false)))
+    (do (reset! events (vec evs)) true)
     (shelve! gid (vec evs))))
 
 (defn add-server-graph!
@@ -931,8 +625,9 @@
   [oid ops]
   ;; a vector: callers build ops with concat, and the schema refuses a seq
   (after! (append-to-log! oid (stamp oid {:ev/type :change :ops (vec ops)}))
-          ;; backend mode: the copy follows when the server's rows arrive (apply-rows!)
-          (fn [err] (when (and (nil? err) (not @remote?)) (sync-bound! oid)) err)))
+          ;; answered once the bound graphs hold the copy: what the caller writes
+          ;; next may use what the ontology just gained (backend mode judges it there)
+          (fn [err] (if err err (after-all! (sync-bound! oid) (constantly nil))))))
 
 (defn make-types-graph!
   "The open graph becomes one that describes types (its ontology property
@@ -960,30 +655,41 @@
               err))
     {:error :no-whole-ontology}))
 
+(defonce ^:private copying (atom {}))   ; [graph ontology-version] → the copy's write, in flight
+
 (defn sync-bound!
   "After a change in the ontology graph `oid`: every graph bound to it on
    this device takes the new copy — or refuses it when it would break data,
-   and stays on its version (`sync-refused` says why)."
+   and stays on its version (`sync-refused` says why). The answers of the
+   copies' writes (a copy already on its way is not written twice)."
   [oid]
   (when-let [e (copy-event oid)]
     ;; the ontology graph folded once, not once per bound graph
-    (let [renames (delay (get-in (kg-of oid) [:graph :relation-renames]))]
-      (doseq [{:keys [id]} (filter #(= oid (:ontology %)) @graphs)
-              :let [k (or (kg-of id) {})
-                    v (get-in k [:ontology :version])]
-              :when (not= v (get-in e [:ops 0 1 :ontology-version]))]
-        ;; a RENAMED relation (2026-11-20): the graph's own links move to the new
-        ;; id in the same change that takes the copy — never a stuck graph
-        (let [renames @renames
-              now (set (map :id (get-in e [:ops 0 1 :ontology-copy :relations])))
-              follow (fn [r] (loop [r r seen #{}] (if-let [n (and (not (seen r)) (get renames r))] (recur n (conj seen r)) r)))
-              plan (into {} (for [{:keys [type]} (:edges k)
-                                  :let [n (follow type)]
-                                  :when (and (not= n type) (now n) (not (now type)))]
-                              [type n]))
-              e (update e :ops (fn [ops] (vec (concat ops (relink-ops k plan)))))
-              r (append-to-log! id (assoc e :ev/ns id :ev/id (str (random-uuid))))]
-          (after! r (fn [err] (swap! sync-refused (if (and err (:error err)) #(assoc % id err) #(dissoc % id))))))))))
+    (let [renames (delay (get-in (kg-of oid) [:graph :relation-renames]))
+          version (get-in e [:ops 0 1 :ontology-version])]
+      (vec
+       (for [{:keys [id]} (filter #(= oid (:ontology %)) @graphs)
+             :let [k (or (kg-of id) {})
+                   v (get-in k [:ontology :version])]
+             :when (not= v version)]
+         (or (get @copying [id version])
+             ;; a RENAMED relation (2026-11-20): the graph's own links move to the new
+             ;; id in the same change that takes the copy — never a stuck graph
+             (let [renames @renames
+                   now (set (map :id (get-in e [:ops 0 1 :ontology-copy :relations])))
+                   follow (fn [r] (loop [r r seen #{}] (if-let [n (and (not (seen r)) (get renames r))] (recur n (conj seen r)) r)))
+                   plan (into {} (for [{:keys [type]} (:edges k)
+                                       :let [n (follow type)]
+                                       :when (and (not= n type) (now n) (not (now type)))]
+                                   [type n]))
+                   e (update e :ops (fn [ops] (vec (concat ops (relink-ops k plan)))))
+                   r (after! (append-to-log! id (assoc e :ev/ns id :ev/id (str (random-uuid))))
+                             (fn [err]
+                               (swap! copying dissoc [id version])
+                               (swap! sync-refused (if (and err (:error err)) #(assoc % id err) #(dissoc % id)))
+                               err))]
+               (when (p/promise? r) (swap! copying assoc [id version] r))
+               r)))))))
 
 (defn- vocabulary-ops
   "A vocabulary written as an ontology graph's nodes and edges — what an
@@ -1008,11 +714,13 @@
    shelved."
   [title & [p]]
   (let [id (str "o-" (.toString (js/Date.now) 36))
-        e (stamp id {:ev/type :change
-                     :ops (into [[:graph-set {:ontology fold/types-ontology :title title}]] (vocabulary-ops p))})]
+        ev {:ev/type :change
+            :ops (into [[:graph-set {:ontology fold/types-ontology :title title}]] (vocabulary-ops p))}]
     (seed-new! id)
     (when (and (shelve! @current @events)
-               (open! id [e] (conj @graphs {:id id :title title :ontology fold/types-ontology})))
+               (open! id [] (conj @graphs {:id id :title title :ontology fold/types-ontology})))
+      ;; its first event goes to the server like any edit
+      (append! ev)
       id)))
 
 (defn create-graph!
@@ -1036,42 +744,25 @@
     (.click a)))
 
 (defn kg-of
-  "Graph `id` folded (the open one is `kg`). Backend mode: its seed and
-   suffix — nil while its seed has not come (it is asked for)."
+  "Graph `id` (the open one is `kg`): its seed — nil while it has not come
+   (it is asked for)."
   [id]
   (cond (= id @current) (kg)
-        (not @remote?) (fold/kg (graph-events id))
         (get @seeds id) (:kg (get @seeds id))
         :else (do (some-> @fetch-seed (apply [id])) nil)))
-
-(defn kg-before
-  "Graph `gid` just before the `i`-th event of its log (local mode)."
-  [gid i]
-  (fold/kg (subvec (graph-events gid) 0 i)))
 
 (defn- reverse-of!
   "Append the change that reverses the event `id` of the open graph; the id
    of that new change, or nil (nothing to reverse, or the guard said no)."
   [id]
-  (if @remote?
-    ;; backend mode: the edit and the graph just before it, from this session's
-    ;; stored edits (apply-rows!) — the reversal goes to the server like any edit
-    (when-let [[e g] (some (fn [[e g]] (when (= id (:ev/id e)) [e g])) (when (= (:graph @befores) @current) (:by @befores)))]
-      (when-let [ops (fold/undo-ops g e)]
-        (let [uid (str (random-uuid))]
-          (reset! replaying? true)
-          (after! (try (append! {:ev/id uid :ev/type :change :ops ops}) (finally (reset! replaying? false)))
-                  (fn [err] (when (nil? err) uid))))))
-  (let [evs @events
-        i (first (keep-indexed #(when (= id (:ev/id %2)) %1) evs))]
-    (when i
-      (when-let [ops (fold/undo-ops (or (when (= (:graph @befores) @current)
-                                          (some (fn [[e g]] (when (identical? e (nth evs i)) g)) (:by @befores)))
-                                        (kg-before @current i))
-                                    (nth evs i))]
+  ;; the edit and the graph just before it, from this session's stored edits
+  ;; (apply-rows!) — the reversal goes to the server like any edit
+  (when-let [[e g] (some (fn [[e g]] (when (= id (:ev/id e)) [e g])) (when (= (:graph @befores) @current) (:by @befores)))]
+    (when-let [ops (fold/undo-ops g e)]
+      (let [uid (str (random-uuid))]
         (reset! replaying? true)
-        (let [err (try (append! {:ev/type :change :ops ops}) (finally (reset! replaying? false)))]
-          (when (nil? err) (:ev/id (peek @events)))))))))
+        (after! (try (append! {:ev/id uid :ev/type :change :ops ops}) (finally (reset! replaying? false)))
+                (fn [err] (when (nil? err) uid)))))))
 
 (defn can-undo? [] (seq (get @undo-stack @current)))
 (defn can-redo? [] (seq (get @redo-stack @current)))
@@ -1084,8 +775,8 @@
       (after! (reverse-of! id)
               (fn [uid]
                 (when uid
-                  ;; backend mode: the reversal's own confirmation put it on the
-                  ;; undo stack (it is an edit) — it belongs on redo instead
+                  ;; the reversal's own confirmation put it on the undo stack
+                  ;; (it is an edit) — it belongs on redo instead
                   (swap! undo-stack update gid (fn [st] (vec (remove #{id uid} st))))
                   (swap! redo-stack update gid (fnil conj []) uid)
                   true))))))
@@ -1106,11 +797,10 @@
   "Download a graph's log as log.edn (the open one by default) — the author
    drops it into kg/{ns}/ in git."
   ([] (export-edn! @current))
-  ([id] (let [save! #(download! (with-out-str (doseq [e %] (prn e))) "application/edn" "log.edn")]
-          (if @remote?
-            ;; backend mode: the server holds the log — fetched for the download
-            (-> (@fetch-log id) (.then save!) (.catch #(reset! last-error {:error :server-unreachable :detail 0})))
-            (save! (graph-events id))))))
+  ;; the server holds the log — fetched for the download
+  ([id] (-> (@fetch-log id)
+            (.then #(download! (with-out-str (doseq [e %] (prn e))) "application/edn" "log.edn"))
+            (.catch #(reset! last-error {:error :server-unreachable :detail 0})))))
 
 (defn export-md!
   "Download a graph as ONE markdown file for a coding agent
@@ -1154,7 +844,8 @@
                   id))))))
 
 (defn delete-graph!
-  "Remove a graph from this device: its log and its registry row. Refused
+  "Remove a graph from this device — after the server deleted it
+   (sync/delete-graph!): its queue and its registry row. Refused
    for an ontology graph a graph here still uses (Denis 2026-11-19 — its
    delete is absent then). The open graph is left first — for another data
    graph, else a fresh empty one — and a failed switch aborts. true when gone."
@@ -1169,30 +860,6 @@
     :else
     (do (swap! sync-refused dissoc id)
         (boolean (forget-graph! id)))))
-
-(defn load-demo!
-  "Fetch a shipped demo graph in the UI's language (kg/demo/{slug}.{loc}.edn,
-   served beside the app) into a graph of its OWN. Three subjects are three
-   graphs, not one soup: the author edits one at a time, while the catalog
-   spans them all. Picking an already-loaded demo just switches to it.
-   Switching the UI language later does NOT re-translate a loaded graph:
-   content lives in the log, not in the dictionary."
-  ([slug] (load-demo! slug nil))
-  ([slug title]
-   (-> (js/fetch (str "demo/" (name slug) "." (name @i18n/locale) ".edn"))
-       (.then (fn [^js r] (if (.-ok r) (.text r) (js/Promise.reject (js/Error. (str (.-status r)))))))
-       (.then (fn [text]
-                ;; each demo is its OWN graph (three subjects, three graphs)
-                ;; — re-picking one switches to it instead of duplicating
-                (let [id (str "demo-" (name slug))]
-                  (if (some #(= id (:id %)) @graphs)
-                    (switch-graph! id)
-                    (let [{evs :events err :error} (read-log text)]
-                      (if err
-                        (reset! last-error err)
-                        (and (do (seed-new! id) true) (shelve! @current @events)
-                             (open! id evs (conj @graphs {:id id :title (or title (name slug))})))))))))
-       (.catch (fn [e] (reset! last-error {:error :demo-unavailable :detail (str e)}))))))
 
 (defn- read-log
   "log.edn text → {:events evs} or {:error e}. A log from another device is
@@ -1214,19 +881,14 @@
     (catch :default e {:error {:error :bad-edn :detail (str e)}})))
 
 (defn import-edn!
-  "Replace the working copy with the log in `text`; `append?` adds instead,
-   skipping events already present by :ev/id. true when written; a refused
-   write leaves the working copy as it was."
+  "The log in `text` into the open graph — `append?` skips events it already
+   holds by :ev/id. The events go to the server like edits: a promise, true
+   once all are stored; false at once when the file is refused."
   ([text] (import-edn! text false))
   ([text append?]
    (let [{evs :events err :error} (if append?
                                      (read-log text (kg) (set (map :ev/id @events)))
                                      (read-log text))]
-     (cond
-       err (do (reset! last-error err) false)
-       ;; backend mode: the events go to the server like edits; true once all are stored
-       @remote? (p/then (p/all (mapv #(remote-append! @current %) evs)) #(every? nil? %))
-       :else
-       (let [before @events]
-         (if append? (swap! events into evs) (reset! events evs))
-         (or (persist!) (do (reset! events before) false)))))))
+     (if err
+       (do (reset! last-error err) false)
+       (p/then (p/all (mapv #(remote-append! @current %) evs)) #(every? nil? %))))))

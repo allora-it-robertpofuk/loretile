@@ -2,33 +2,17 @@
 
 A learning platform built on a knowledge graph: small learning objects, a
 per-learner mastery model, and an AI tutor that works on top of the graph.
-It also works as a graph tool for any ontology. Runs entirely in the browser
-with your own provider key, or behind its own server with a shared LLM gateway.
+It also works as a graph tool for any ontology. It runs behind its own
+server: the server holds the LLM gateway and its token for everyone, keeps
+the graphs in one SQLite file and judges every change.
 
 Live: https://loretile.com
 
 ## Quick start
 
-Loretile runs two ways: as static files in the browser, where each user
-brings their own model key, or as a Docker container whose server holds the
-LLM gateway and its token for everyone.
+### Docker
 
-### Browser only
-
-Download `loretile-app-<version>.tar.gz` from
-[Releases](https://github.com/smogstate/loretile/releases) and serve it with
-any static web server:
-
-    tar -xzf loretile-app-<version>.tar.gz
-    cd loretile-app-<version>
-    python3 -m http.server 8000
-
-Open http://localhost:8000/ and enter a provider key under Settings →
-Assistant. The `-enterprise` package is the same app without the demo graphs.
-
-### Docker, with a backend
-
-    docker run -p 8080:8080 \
+    docker run -p 8080:8080 -v loretile:/var/lib/loretile \
       -e LLM_URL=https://api.deepseek.com/chat/completions \
       -e LLM_MODEL=deepseek-chat \
       -e LLM_TOKEN=sk-... \
@@ -39,14 +23,15 @@ adds the token; users never see a key. There is no login: run it behind
 your auth proxy.
 
 For more than a few settings, put them in one EDN file and point
-`LORETILE_CONFIG` at it, as `file:///…` (mount it into the container) or
-`s3://bucket/key`. It is re-read every 10 seconds. Every key in it can be
-overridden from the environment: `[:llm :token-ttl-ms]` is
-`LLM_TOKEN_TTL_MS`. All settings, including a token provider function, S3
-merge files and S3-compatible endpoints, are in
-[server/config.example.edn](server/config.example.edn).
+`LORETILE_CONFIG` at it, as `file:///…` (mount it into the container). It
+is re-read every 10 seconds. Every key in it can be overridden from the
+environment: `[:llm :token-ttl-ms]` is `LLM_TOKEN_TTL_MS`. Graphs live in
+one SQLite file (`GRAPHS_URL=sqlite:///var/lib/loretile/loretile.sqlite3`;
+mount a volume there). All settings, including a token provider function,
+are in [server/config.example.edn](server/config.example.edn); installation
+and every setting, explained: [docs/installation.md](docs/installation.md).
 
-    docker run -p 8080:8080 \
+    docker run -p 8080:8080 -v loretile:/var/lib/loretile \
       -v /etc/loretile:/etc/loretile:ro \
       -e LORETILE_CONFIG=file:///etc/loretile/config.edn \
       ghcr.io/smogstate/loretile:latest
@@ -55,9 +40,11 @@ merge files and S3-compatible endpoints, are in
 
 Needs Node 26 and Java 25 (shadow-cljs and the server).
 
-    make dev                      # local dev server
+    make dev                      # rebuild the app as you edit (shadow-cljs watch) …
+    make server CONFIG=file:///…  # … and, in a second terminal, serve it behind its server
     make test                     # unit tests + codebase-graph check
-    make server CONFIG=file:///…  # the app behind the server, locally
+    make test-server              # the server's tests
+    make checks                   # every browser check (each starts a server)
     make docker                   # the Docker image
 
 Comments in the code cite `wiki/*.md` pages. Those design notes are not

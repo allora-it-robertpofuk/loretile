@@ -7,12 +7,12 @@
 // Also: a link card the guard refuses (it would close a loop) stays in the
 // pile with its accept disabled until discarded — before, it stayed
 // clickable for ever at the top of the pile.
-// Usage: serve public/ first, then: node test/split-check.js [baseUrl]
+// Usage: node test/split-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
+const { startApp } = require('./lib/app');
 const G = require('./lib/graphs');
 const fs = require('fs');
 const path = require('path');
-const BASE = process.argv[2] || 'http://localhost:8291';
 const CHROME = process.env.CHROME_BIN || '/usr/bin/google-chrome';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
@@ -26,6 +26,9 @@ fs.writeFileSync(FIXTURE, Array.from({ length: 12 }, (_, i) =>
   `[стр. ${i + 1}] Topic ${i + 1} ` + 'lorem ipsum dolor sit amet '.repeat(92)).join('\n'));
 
 (async () => {
+  // the gateway's long reply for an intake part (:max-output), as a preset gave it
+  const app = await startApp({ env: { LLM_MAX_OUTPUT: '16000' } });
+  const BASE = app.base;
   const browser = await puppeteer.launch({ executablePath: CHROME, headless: 'new', args: ['--no-sandbox', '--disable-gpu'] });
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.log('PAGE ERROR', e.message));
@@ -34,7 +37,7 @@ fs.writeFileSync(FIXTURE, Array.from({ length: 12 }, (_, i) =>
     const orig = window.fetch.bind(window);
     window.__topicCalls = [];
     window.fetch = (url, opts) => {
-      if (!String(url).includes('api.anthropic.com')) return orig(url, opts);
+      if (!String(url).endsWith('api/llm')) return orig(url, opts);
       const body = JSON.parse(opts.body);
       const user = body.messages[0].content;
       let text;
@@ -64,8 +67,6 @@ fs.writeFileSync(FIXTURE, Array.from({ length: 12 }, (_, i) =>
   await page.evaluate(() => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done'].forEach((k) => localStorage.setItem(k, '1'));
-    localStorage.setItem('loretile-llm-config',
-      '{:preset :anthropic :shape :anthropic :url "https://api.anthropic.com/v1/messages" :model "test" :key "sk-test"}');
   });
   await page.goto(BASE + '#/chat', { waitUntil: 'networkidle0' });
   await page.reload({ waitUntil: 'networkidle0' });
@@ -94,7 +95,7 @@ fs.writeFileSync(FIXTURE, Array.from({ length: 12 }, (_, i) =>
   check(/ответ не уместился — читаю эту часть двумя половинами/.test(said), 'the chat says why it reads the part again');
   check(!/Unterminated|JSON/.test(said), 'no parse error reaches the author');
   // a node's props hold no nested map here: [:node-set "t-1" {… :status :proposed …}]
-  const nodesWith = (status) => page.evaluate((st) => new Set([...loretileLog().matchAll(new RegExp('\\[:node-set "([^"]+)" \\{[^{}]*:status :' + st + '\\b', 'g'))].map((m) => m[1])).size, status);
+  const nodesWith = (status) => page.evaluate(async (st) => new Set([...(await loretileLog()).matchAll(new RegExp('\\[:node-set "([^"]+)" \\{[^{}]*:status :' + st + '\\b', 'g'))].map((m) => m[1])).size, status);
   const proposed = await nodesWith('proposed');
   check(proposed === 12, `every page's topic was proposed (${proposed} of 12)`);
   check(new RegExp('частей: ' + whole.length).test(said), `the run reports the parts it actually read (${whole.length})`);
@@ -111,18 +112,21 @@ fs.writeFileSync(FIXTURE, Array.from({ length: 12 }, (_, i) =>
   const allLinks = await page.$('.accept-all-links');
   check(allLinks !== null, 'then the links, also in one tap');
   if (allLinks) await allLinks.click();
-  await sleep(300);
+  await page.waitForSelector('div.error', { timeout: 10000 }).catch(() => null);
   const banner = await page.$eval('div.error', (e) => e.textContent).catch(() => '');
   check(/замкнула бы цикл/.test(banner) && !/Цикл в requires/.test(banner), 'the refusal names the loop: ' + banner.slice(0, 90));
+  // the accepted card goes once the server confirms it; the refused one stays
+  await page.waitForFunction(() => document.querySelectorAll('.cards .card').length <= 1, { timeout: 10000 }).catch(() => null);
   const stuck = await page.$$eval('.cards .card', (cs) => cs.map((c) => ({ t: c.textContent, off: c.querySelector('button.primary') && c.querySelector('button.primary').disabled })));
   check(stuck.length === 1 && stuck[0].off, 'the refused card stays, its accept disabled (' + stuck.length + ' left)');
   const drop = await page.$('.cards .card button:not(.primary)');
   if (drop) { await drop.click(); await sleep(250); }
   check((await page.$$('.cards .card')).length === 0, 'discard removes it');
-  const log = await page.evaluate(() => loretileLog());
+  const log = await page.evaluate(() => loretileLog());   // a promise in backend mode: evaluate awaits it
   check((log.match(/\[:edge-set "[^"]+" :requires "[^"]+" \{[^{}]*:status :accepted/g) || []).length === 1, 'one direction accepted, the loop never written');
 
   await browser.close();
+  await app.stop();
   try { fs.unlinkSync(FIXTURE); } catch (_) {}
   console.log(failures ? `\n${failures} FAILED` : '\nALL PASSED');
   process.exit(failures ? 1 : 0);

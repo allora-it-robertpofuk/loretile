@@ -1,10 +1,10 @@
 // Reader marks (==essence==, ++example++) — a learner option, on by default:
 // rendered as highlights with a legend, hidden by the learner's toggle (kept
 // on the device), stripped from what the tutor model sees, always visible to
-// the author. Usage: make engines; serve public/ on :8291; node test/marks-check.js
+// the author. Usage: make engines; node test/marks-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
 const fs = require('fs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -18,6 +18,8 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
 }
 
 (async () => {
+  const app = await startApp({ shape: 'anthropic', demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -30,7 +32,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
     const orig = window.fetch.bind(window);
     window.__calls = [];
     window.fetch = (url, opts) => {
-      if (String(url).includes('api.anthropic.com')) {
+      if (String(url).endsWith('api/llm')) {
         window.__calls.push(JSON.parse(opts.body));
         return Promise.resolve(new Response(JSON.stringify({ content: [{ type: 'text', text: 'Ответ.' }] }), { status: 200 }));
       }
@@ -55,11 +57,10 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
   await page.evaluate(() => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
-    localStorage.setItem('loretile-llm-config', '{:preset :anthropic :shape :anthropic :url "https://api.anthropic.com/v1/messages" :model "test" :key "sk-test"}');
   });
   await page.reload({ waitUntil: 'networkidle0' }); await sleep(400);
   await page.evaluate(() => [...document.querySelectorAll('button.demo-row')].find((b) => /виноград/i.test(b.textContent)).click());
-  await sleep(1500);
+  await app.loaded(page);
   await page.goto(BASE + '#/learn/vineyard-season', { waitUntil: 'networkidle0' }); await sleep(500);
   await page.click('.learn .start'); await sleep(300);
   let n = 0;
@@ -101,6 +102,8 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/vineyard.ru.edn', 'u
     'editing shows the raw marks and how to write them');
 
   await browser.close();
+
+  await app.stop();
   console.log(failures ? 'MARKS CHECK FAILED' : 'MARKS CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

@@ -1,10 +1,10 @@
 // The gap loop on the demo course (wiki/MVP.md): diagnostic → plan of gaps
 // only → learn with the two-in-a-row check → final → fail → shorter round 2
 // → pass. Answers are chosen by reading the demo log's keys, so the walk is
-// deterministic. Usage: serve public/ first, then: node test/learn-check.js
+// deterministic. Usage: node test/learn-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
 const fs = require('fs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -22,6 +22,8 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/log.edn', 'utf8').sp
 }
 
 (async () => {
+  const app = await startApp({ shape: 'anthropic', demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -35,7 +37,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/log.edn', 'utf8').sp
     const orig = window.fetch.bind(window);
     window.__llmCalls = [];
     window.fetch = (url, opts) => {
-      if (String(url).includes('api.anthropic.com')) {
+      if (String(url).endsWith('api/llm')) {
         window.__llmCalls.push(JSON.parse(opts.body));
         const body = JSON.parse(opts.body);
         const sys = body.system || '';
@@ -50,12 +52,11 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/log.edn', 'utf8').sp
   await page.goto(BASE, { waitUntil: 'networkidle0' });
   await page.evaluate(() => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru'); localStorage.setItem('loretile-tour-done','1'); localStorage.setItem('loretile-chat-tour-done','1'); localStorage.setItem('loretile-learn-tour-done','1');
-    localStorage.setItem('loretile-llm-config', '{:preset :anthropic :shape :anthropic :url "https://api.anthropic.com/v1/messages" :model "test" :key "sk-test"}');
   });
   await page.reload({ waitUntil: 'networkidle0' });
   await sleep(300);
   await page.click('.load-demo');
-  await sleep(2000);
+  await app.loaded(page); await sleep(300);
 
   const text = (sel) => page.$eval(sel, (e) => e.textContent).catch(() => '');
   const stage = () => page.$eval('.learn', (e) => e.dataset.stage).catch(() => '');
@@ -298,13 +299,14 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/log.edn', 'utf8').sp
   // Publishing such a course is now blocked at the door, so the case that
   // remains real is a course that arrived some other way: an imported log, or
   // one published before the gate existed. Inject exactly that.
-  await page.evaluate(() => {
-    const log = loretileLog();
+  {
     const ev = '{:ev/id "legacy-course" :ev/ns "demo-sql" :ev/actor "import" :ev/ts 1 '
       + ':ev/type :change :ops [[:node-set "legacy" {:is :course :title "Ввезённый курс" '
       + ':targets [["tables" :apprentice] ["select" :apprentice]] :locale "ru" :pass-threshold 80}]]}';
-    localStorage.setItem('loretile-kg-log', log.replace(/\]\s*$/, ' ' + ev + ']'));
-  });
+    const r = await fetch(BASE + 'api/graphs/demo-sql/events', { method: 'POST', headers: { 'content-type': 'application/edn' },
+      body: '{:after 0 :events [' + ev + ']}' }).then((x) => x.text());
+    check(!/:error/.test(r), 'the imported course reaches the server' + (/:error/.test(r) ? ': ' + r.slice(0, 200) : ''));
+  }
   await page.goto(BASE + '#/learn/legacy', { waitUntil: 'networkidle0' });
   await page.reload({ waitUntil: 'networkidle0' });
   await sleep(900);
@@ -341,7 +343,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/log.edn', 'utf8').sp
     await ph.goto(BASE, { waitUntil: 'networkidle0' });
     await ph.evaluate(() => { localStorage.clear(); localStorage.setItem('loretile-locale', 'ru'); for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1'); });
     await ph.reload({ waitUntil: 'networkidle0' }); await sleep(1000);
-    await ph.tap('.load-demo'); await sleep(2000);
+    await ph.tap('.load-demo'); await app.loaded(ph); await sleep(300);
     await ph.goto(BASE + '#/learn/sql-analyst', { waitUntil: 'networkidle0' }); await sleep(600);
     await ph.tap('.learn .start'); await sleep(600);
     // what a finger leaves behind: the pointer resting on the first answer
@@ -370,6 +372,7 @@ for (const line of fs.readFileSync(__dirname + '/../kg/demo/log.edn', 'utf8').sp
     await ctx.close();
   }
   await browser.close();
+  await app.stop();
   console.log(failures ? 'LEARN CHECK FAILED' : 'LEARN CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

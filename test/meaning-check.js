@@ -5,16 +5,20 @@
 //  - #/ontology: set the owner (a graph-set op)
 //  - the agent export (.md) and the RDF export (.ttl) carry both
 //  - a learning graph shows no description cells (its words are built in)
-// Usage: serve public/ on :8291; node test/meaning-check.js
+// Usage: node test/meaning-check.js (it starts the server: test/lib/app.js)
 const path = require('path');
 const puppeteer = require('puppeteer-core');
+const fs = require('fs');
+
 const G = require('./lib/graphs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
 
 (async () => {
+  const app = await startApp({ demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({ executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome', headless: 'new', args: ['--no-sandbox', '--disable-gpu'] });
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.log('PAGE ERROR', e.message));
@@ -33,7 +37,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
     await page.keyboard.down('Control'); await page.keyboard.press('KeyA'); await page.keyboard.up('Control');
     await page.keyboard.press('Backspace');
   };
-  const log = () => page.evaluate(() => loretileLog() || '');
+  const log = () => page.evaluate(async () => (await loretileLog()) || '');
   const download = async (sel) => {
     await page.evaluate(() => { window.__blob = null; });
     // exports live on each graph's row in the Graphs view (2026-11-19)
@@ -50,7 +54,7 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   await page.reload({ waitUntil: 'networkidle0' }); await sleep(400);
 
   // --- a learning graph: built-in words, no description cells -------------------
-  await page.click('.load-demo'); await sleep(1500);
+  await page.click('.load-demo'); await app.loaded(page);
   await page.goto(BASE + '#/ontology', { waitUntil: 'networkidle0' }); await sleep(300);
   check(await page.$('.ontology-page .owner-form') !== null, 'every graph can name its owner, a learning one too');
   check(await page.$('.ontology-page .desc-cell') === null, 'a learning graph shows no description cells');
@@ -90,6 +94,8 @@ const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); 
   check(/v:process a owl:Class/.test(ttl) && /rdfs:domain v:metric/.test(ttl), 'types are classes, endpoints domain and range');
 
   await browser.close();
+
+  await app.stop();
   console.log(failures ? 'MEANING CHECK FAILED' : 'MEANING CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });

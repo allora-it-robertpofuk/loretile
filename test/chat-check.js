@@ -1,11 +1,11 @@
 // M0.3 end-to-end check of the intake chat: mock the LLM at fetch level
-// (kintale chat-check pattern) → configure BYOK → paste material → send →
+// (kintale chat-check pattern) → paste material → send →
 // proposal cards render → accept concept/edge/object/question → events
 // land, tile appears on the map, question queued. Screenshots 1280/390.
-// Usage: serve public/, then: node test/chat-check.js [baseUrl]
+// Usage: node test/chat-check.js (it starts the server: test/lib/app.js)
 
 const puppeteer = require('puppeteer-core');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const CHROME = process.env.CHROME_BIN || '/usr/bin/google-chrome';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
@@ -23,6 +23,8 @@ const MOCK_OPS = {
 };
 
 (async () => {
+  const app = await startApp({ model: 'claude-test' });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: CHROME, headless: 'new',
     args: ['--no-sandbox', '--disable-gpu', '--lang=ru'],
@@ -34,7 +36,7 @@ const MOCK_OPS = {
     const orig = window.fetch.bind(window);
     window.__llmCalls = [];
     window.fetch = (url, opts) => {
-      if (String(url).includes('api.anthropic.com')) {
+      if (String(url).endsWith('api/llm')) {
         window.__llmCalls.push(JSON.parse(opts.body));
         return Promise.resolve(new Response(JSON.stringify({
           content: [{ type: 'text', text: JSON.stringify(mock) }],
@@ -48,22 +50,10 @@ const MOCK_OPS = {
   await page.evaluate(() => { localStorage.clear(); localStorage.setItem('loretile-locale', 'ru'); localStorage.setItem('loretile-tour-done','1'); localStorage.setItem('loretile-chat-tour-done','1'); localStorage.setItem('loretile-learn-tour-done','1'); });
   await page.goto(BASE + '#/chat', { waitUntil: 'networkidle0' });
   await page.reload({ waitUntil: 'networkidle0' });
-  await sleep(200);
+  await app.loaded(page);
 
   check(await page.$('.chat') !== null, 'chat view opens');
-  check(/ключ не настроен/.test(await page.$eval('.chat-head', (e) => e.textContent)),
-    'unconfigured state visible');
-
-  // configure BYOK (anthropic preset)
-  await page.click('.chat-head .pt-model');   // → #/settings
-  await sleep(200);
-  const inputs = await page.$$('.settings-page input');
-  await inputs[2].type('sk-test-123');
-  await page.click('.settings-page button.primary');
-  await sleep(150);
-  await page.goto(BASE + '#/chat', { waitUntil: 'networkidle0' });
-  await sleep(200);
-  check(/claude/.test(await page.$eval('.chat-head', (e) => e.textContent)), 'model shown after config');
+  check(/claude-test/.test(await page.$eval('.chat-head', (e) => e.textContent)), "the server's model is shown");
   check(/прикрепите PDF/.test(await page.$eval('.chat .msgs', (e) => e.textContent).catch(() => '')), 'an empty sitting says what it is for');
 
   // send material
@@ -90,7 +80,7 @@ const MOCK_OPS = {
     await sleep(150);
   }
   check((await page.$$('.card')).length === 0, 'all cards resolved');
-  const logC = await page.evaluate(() => loretileLog());
+  const logC = await page.evaluate(async () => await loretileLog());
   const ops = logC.split('[:node-set ').slice(1);
   check(ops.some((o) => o.includes(':is :object')) && ops.some((o) => o.includes(':is :question')), 'ticked drafts went in with their topics');
 
@@ -113,6 +103,7 @@ const MOCK_OPS = {
   await page.screenshot({ path: 'test/shot-chat-mobile.png' });
 
   await browser.close();
+  await app.stop();
   console.log(failures === 0 ? 'CHAT CHECK OK' : 'CHAT CHECK FAILED: ' + failures);
   process.exit(failures === 0 ? 0 : 1);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(2); });

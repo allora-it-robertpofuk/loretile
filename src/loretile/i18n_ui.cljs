@@ -88,6 +88,7 @@
    :ui/redone {:ru "Возвращено" :de "Wiederhergestellt" :en "Redone"}
    :ui/nothing-to-undo {:ru "Нечего отменять" :de "Nichts rückgängig zu machen" :en "Nothing to undo"}
    :ui/nothing-to-redo {:ru "Нечего возвращать" :de "Nichts wiederherzustellen" :en "Nothing to redo"}
+   :ui/needs-server {:ru "Loretile работает со своим сервером: эту страницу должен отдавать он (Docker-образ ghcr.io/smogstate/loretile)." :de "Loretile läuft mit seinem Server: Diese Seite muss von ihm ausgeliefert werden (Docker-Image ghcr.io/smogstate/loretile)." :en "Loretile runs with its server: this page has to be served by it (the Docker image ghcr.io/smogstate/loretile)."}
    :ui/server-graphs {:ru "На сервере" :de "Auf dem Server" :en "On the server"}
    :ui/server-graphs-loading {:ru "Смотрю, что есть на сервере…" :de "Frage den Server…" :en "Asking the server…"}
    :ui/server-graphs-offline {:ru "Сервер сейчас не отвечает — графы на этом устройстве работают как обычно." :de "Der Server antwortet nicht — die Graphen auf diesem Gerät funktionieren wie immer." :en "The server is not answering — the graphs on this device work as usual."}
@@ -123,7 +124,11 @@
    :ui/rename {:ru "Переименовать" :de "Umbenennen" :en "Rename"}
    :ui/rename-prompt {:ru "Новое название:" :de "Neuer Name:" :en "New name:"}
    :ui/delete {:ru "Удалить" :de "Löschen" :en "Delete"}
-   :ui/delete-confirm {:ru "Удалить «{title}» с этого устройства? Это не отменить — сначала экспортируйте, если он нужен." :de "«{title}» von diesem Gerät löschen? Das lässt sich nicht rückgängig machen — vorher exportieren, wenn Sie ihn brauchen." :en "Delete «{title}» from this device? This cannot be undone — export it first if you need it."}
+   :ui/error-graph-deleted {:ru "Граф «{title}» удалён на сервере — его больше нет." :de "Der Graph «{title}» wurde auf dem Server gelöscht — es gibt ihn nicht mehr." :en "The graph «{title}» was deleted on the server — it is gone."}
+   :ui/archive {:ru "В архив" :de "Archivieren" :en "Archive"}
+   :ui/unarchive {:ru "Из архива" :de "Wiederherstellen" :en "Unarchive"}
+   :ui/archived-graphs {:ru "Архив" :de "Archiv" :en "Archived"}
+   :ui/delete-confirm {:ru "Удалить «{title}» навсегда — с сервера, для всех? Это не отменить: сначала экспортируйте, если он нужен, или уберите в архив." :de "«{title}» endgültig löschen — vom Server, für alle? Das lässt sich nicht rückgängig machen: vorher exportieren, wenn Sie ihn brauchen, oder archivieren." :en "Delete «{title}» for good — from the server, for everyone? This cannot be undone: export it first if you need it, or archive it instead."}
    :ui/error-ontology-in-use {:ru "Эту онтологию используют графы на этом устройстве." :de "Diese Ontologie wird von Graphen auf diesem Gerät verwendet." :en "Graphs on this device use this ontology."}
    :ui/ontology-graph {:ru "онтология" :de "Ontologie" :en "ontology"}
    :ui/ontology-of {:ru "Онтология:" :de "Ontologie:" :en "Ontology:"}
@@ -345,10 +350,8 @@
    :ui/exercise-accepts-wrong {:ru "Принимает неверный ответ: " :de "Akzeptiert eine falsche Antwort: " :en "Accepts a wrong answer: "}
    :ui/budget-spent {:ru "Дневной лимит токенов исчерпан ({used} из {budget}) — запрос не отправлен. Поднимите лимит в Настройках или продолжите завтра." :de "Das Tageslimit an Tokens ist erreicht ({used} von {budget}) — die Anfrage wurde nicht gesendet. Erhöhen Sie das Limit in den Einstellungen oder machen Sie morgen weiter." :en "Today's token budget is spent ({used} of {budget}) — the request was not sent. Raise the budget in Settings or continue tomorrow."}
    :ui/budget-unrecorded {:ru "Расход не удаётся записать — хранилище браузера заполнено. Освободите место (удалите ненужный граф) — до тех пор вызовы модели остановлены." :de "Der Verbrauch lässt sich nicht speichern — der Browserspeicher ist voll. Schaffen Sie Platz (löschen Sie einen nicht benötigten Graphen) — bis dahin sind Modellaufrufe gestoppt." :en "Usage cannot be recorded — the browser storage is full. Free some space (delete a graph you do not need); until then model calls are stopped."}
-   :ui/graph-recovered {:ru "Восстановленный граф" :de "Wiederhergestellter Graph" :en "Recovered graph"}
    :ui/budget-corrupt {:ru "Запись лимита токенов на этом устройстве повреждена, поэтому лимит считается исчерпанным — запрос не отправлен. Сохраните лимит в Настройках; повреждённый счёт дня также обнулится в следующие сутки UTC." :de "Der Token-Limit-Eintrag auf diesem Gerät ist beschädigt, daher gilt das Limit als erreicht — die Anfrage wurde nicht gesendet. Speichern Sie ein Limit in den Einstellungen; ein beschädigter Tageszähler setzt sich außerdem am nächsten UTC-Tag zurück." :en "The token budget record on this device is damaged, so the budget counts as spent — the request was not sent. Save a budget in Settings; a damaged day's count also clears at the next UTC day."}
    :ui/budget-heading {:ru "Лимит токенов в день" :de "Token-Limit pro Tag" :en "Tokens per day"}
-   :ui/budget-lead {:ru "Ключ ваш — и счёт ваш. Запрос, который может превысить лимит, не отправляется." :de "Der Schlüssel ist Ihrer — die Rechnung auch. Eine Anfrage, die das Limit überschreiten könnte, wird nicht gesendet." :en "The key is yours, and so is the bill. A request that could cross the budget is not sent."}
    :ui/budget-usage {:ru "Сегодня: {used} из {budget} токенов · запросов: {calls}" :de "Heute: {used} von {budget} Tokens · Anfragen: {calls}" :en "Today: {used} of {budget} tokens · requests: {calls}"}
    :ui/exercise-empty-passes {:ru "Пустой ответ уже даёт ожидаемый вывод — его печатает подготовка. Тогда засчитается что угодно: пусть результат печатает решение." :de "Eine leere Antwort ergibt schon die erwartete Ausgabe — die Vorbereitung druckt sie. Dann zählt alles: Lassen Sie die Lösung das Ergebnis ausgeben." :en "An empty answer already produces the expected output — the setup prints it. Then anything would pass: let the solution print the result."}
    :ui/exercise-vacuous {:ru "Скрытые проверки проходят и без ответа — тогда засчитается что угодно. Проверьте то, что должен написать ученик." :de "Die versteckten Prüfungen bestehen auch ohne Antwort — dann zählt alles. Prüfen Sie, was der Lernende schreiben soll." :en "The hidden checks pass with no answer at all, so anything would count. Check what the learner has to write."}
@@ -687,8 +690,6 @@
    :ui/save-sources-to-folder {:ru "Сохранить источники в папку…" :de "Quellen in einen Ordner speichern…" :en "Save sources to a folder…"}
    :ui/files-saved {:ru "Сохранено файлов: {n}" :de "Gespeicherte Dateien: {n}" :en "Files saved: {n}"}
    :ui/course-word {:ru "курс" :de "Kurs" :en "course"}
-   :ui/model-label {:ru "Модель: {label}" :de "Modell: {label}" :en "Model: {label}"}
-   :ui/current-hint {:ru "текущая" :de "aktuell" :en "current"}
    :ui/topic-lower {:ru "тема" :de "Thema" :en "topic"}
    :ui/palette-title {:ru "Найти тему, курс или команду — ↑↓, Enter" :de "Thema, Kurs oder Befehl finden — ↑↓, Enter" :en "Find a topic, course or command — ↑↓, Enter"}
    :ui/palette-placeholder {:ru "например: название темы или «настройки»" :de "z. B. ein Thema oder «Einstellungen»" :en "e.g. a topic name or “settings”"}
@@ -724,9 +725,6 @@
    :ui/cat-ask-guide {:ru "Спросить помощника" :de "Den Helfer fragen" :en "Ask the helper"}
    :ui/palette-to-author {:ru "Карта графа (автор)" :de "Graphkarte (Autor)" :en "Graph map (author)"}
    :ui/error-unknown-route {:ru "Нет такой страницы: {route} — открыта карта." :de "Diese Seite gibt es nicht: {route} — die Karte ist geöffnet." :en "No such page: {route} — the map is open."}
-   :ui/error-old-format {:ru "Графов в старом формате: {n} — их больше не открыть (формат событий сменился 2026-11-20). Они отложены, не удалены; загрузите демо заново или импортируйте граф, экспортированный в новом формате."
-                         :de "Graphen im alten Format: {n} — sie lassen sich nicht mehr öffnen (das Ereignisformat hat sich am 2026-11-20 geändert). Sie sind beiseitegelegt, nicht gelöscht; laden Sie die Demos neu oder importieren Sie einen Graphen im neuen Format."
-                         :en "Graphs in the old format: {n} — they can no longer be opened (the event format changed on 2026-11-20). They were set aside, not deleted; reload the demos or import a graph exported in the new format."}
    :ui/error-server-refused {:ru "Сервер не принял правку — граф там уже другой: {why}" :de "Der Server hat die Änderung abgelehnt — der Graph ist dort schon anders: {why}" :en "The server refused this edit — the graph there has changed: {why}"}
    :ui/error-server-unreachable {:ru "Сервер недоступен — правки не сохранены ({n}). Проверьте соединение и повторите" :de "Server nicht erreichbar — Änderungen nicht gespeichert ({n}). Verbindung prüfen und erneut versuchen" :en "The server is out of reach — edits not saved ({n}). Check the connection and try again"}
    :ui/hood-note {:ru "Показаны {n} из {m} тем — рядом с «{title}». Нажмите тему, чтобы перейти к ней; Ctrl+K — найти любую" :de "{n} von {m} Themen — rund um „{title}“. Tippen Sie ein Thema an, um dorthin zu gehen; Strg+K findet jedes" :en "Showing {n} of {m} topics — around «{title}». Tap a topic to move there; Ctrl+K finds any"}
@@ -776,17 +774,9 @@
    :ui/search {:ru "Найти тему, курс или команду (Ctrl+K)" :de "Thema, Kurs oder Befehl finden (Strg+K)" :en "Find a topic, course or command (Ctrl+K)"}
    :ui/menu {:ru "Меню" :de "Menü" :en "Menu"}
 
-   ;; merge files (loretile.merge)
-   :ui/merges {:ru "Слияния" :de "Zusammenführungen" :en "Merges"}
-   :ui/merge-badge {:ru "К слиянию: {n}" :de "Zusammenführen: {n}" :en "To merge: {n}"}
+   ;; changesets (wiki/Changesets.md)
    :ui/changesets {:ru "Изменения" :de "Änderungen" :en "Changesets"}
    :ui/changeset-badge {:ru "Изменений: {n}" :de "Änderungen: {n}" :en "Changesets: {n}"}
-   :ui/merges-lead {:ru "Адрес бакета S3 с файлами изменений. Файлы для графа лежат в merges/{id графа}/ и ждут в меню, пока не слиты; слитый файл становится источником графа."
-                    :de "Adresse des S3-Buckets mit Änderungsdateien. Dateien für einen Graphen liegen unter merges/{Graph-ID}/ und warten im Menü, bis sie zusammengeführt sind; eine zusammengeführte Datei wird zur Quelle des Graphen."
-                    :en "Address of the S3 bucket with change files. Files for a graph live under merges/{graph id}/ and wait in the menu until merged; a merged file becomes a source of the graph."}
-   :ui/merge-url-placeholder {:ru "https://storage.yandexcloud.net/бакет" :de "https://storage.yandexcloud.net/bucket" :en "https://storage.yandexcloud.net/bucket"}
-   :ui/merge-error {:ru "Не удалось прочитать слияния: {e}" :de "Zusammenführungen konnten nicht gelesen werden: {e}" :en "Could not read merges: {e}"}
-   :ui/merge-count {:ru "Ждут слияния: {n}" :de "Warten auf Zusammenführung: {n}" :en "Waiting to merge: {n}"}
 
    ;; the graph as it stood (bitemporal cut)
    :ui/asof {:ru "Состояние на дату" :de "Stand zu einem Zeitpunkt" :en "The graph as it stood"}

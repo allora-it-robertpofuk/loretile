@@ -2,10 +2,10 @@
 // (PGlite) in the browser. Walks the demo SQL course to the WHERE exercise
 // twice: once answering wrong (explained, solution shown), once right with a
 // query shaped differently from the reference (closes the topic).
-// Usage: make pglite; serve public/ on :8291; node test/exercise-check.js
+// Usage: make engines; node test/exercise-check.js (it starts the server: test/lib/app.js)
 const puppeteer = require('puppeteer-core');
 const fs = require('fs');
-const BASE = process.argv[2] || 'http://localhost:8291';
+const { startApp } = require('./lib/app');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let failures = 0;
 const check = (ok, name) => { console.log((ok ? 'PASS' : 'FAIL') + ' ' + name); if (!ok) failures++; };
@@ -24,6 +24,8 @@ for (const line of logs.split('\n')) {
 }
 
 (async () => {
+  const app = await startApp({ demos: true });
+  const BASE = app.base;
   const browser = await puppeteer.launch({
     executablePath: process.env.CHROME_BIN || '/usr/bin/google-chrome',
     headless: 'new', args: ['--no-sandbox', '--disable-gpu'],
@@ -32,8 +34,12 @@ for (const line of logs.split('\n')) {
   page.on('pageerror', (e) => console.log('PAGE ERROR', e.message));
   page.on('dialog', (d) => d.accept());
   await page.setViewport({ width: 1280, height: 900 });
+  await page.evaluateOnNewDocument(() => {
+    const orig = window.fetch.bind(window);
+    window.fetch = (url, opts) => (String(url).endsWith('api/llm') ? Promise.resolve(new Response('', { status: 503 })) : orig(url, opts));
+  });
   await page.goto(BASE, { waitUntil: 'networkidle0' });
-  // no LLM key: a miss must still explain itself (the fallback shows the solution)
+  // the model unreachable: a miss must still explain itself (the fallback shows the solution)
   await page.evaluate(() => {
     localStorage.clear(); localStorage.setItem('loretile-locale', 'ru');
     for (const k of ['loretile-tour-done', 'loretile-chat-tour-done', 'loretile-learn-tour-done']) localStorage.setItem(k, '1');
@@ -41,7 +47,7 @@ for (const line of logs.split('\n')) {
   await page.reload({ waitUntil: 'networkidle0' });
   await sleep(300);
   await page.click('.load-demo');
-  await sleep(1500);
+  await app.loaded(page); await sleep(500);
 
   const LIVE = '.qcard:not(.done)';
   const text = (sel) => page.$eval(sel, (e) => e.textContent).catch(() => '');
@@ -241,7 +247,7 @@ for (const line of logs.split('\n')) {
   await setSol('SELECT c.city FROM customers c JOIN orders o ON o.customer_id = c.id GROUP BY c.city HAVING SUM(o.amount) > 200');
   await add();
   check((await nItems()) === before + 1, 'a solution that runs and returns rows is saved');
-  const log = await page.evaluate(() => loretileLogs());
+  const log = await page.evaluate(async () => await loretileLog());
   const added = log.split('{:ev/id').find((e) => e.includes('Города, где сумма заказов больше 200')) || '';
   check(/:kind :exercise/.test(added) && /:schema "customers\(id, name, city\)\\norders\(id, customer_id, amount, placed\)"/.test(added),
     'it is stored as an exercise, with the table list read from Postgres' + (/:schema/.test(added) ? '' : ' — got ' + added.slice(0, 300)));
@@ -264,7 +270,7 @@ for (const line of logs.split('\n')) {
   await page.goto(BASE + '#/', { waitUntil: 'networkidle0' });
   await page.reload({ waitUntil: 'networkidle0' }); await sleep(400);
   await page.evaluate(() => [...document.querySelectorAll('button.demo-row')].find((b) => /виноград/i.test(b.textContent)).click());
-  await sleep(1500);
+  await app.loaded(page); await sleep(500);
   await page.goto(BASE + '#/learn/vineyard-season', { waitUntil: 'networkidle0' }); await sleep(500);
   await page.click('.learn .start'); await sleep(300);
   check(await page.$('.scratch-toggle') === null && await page.$('.scratch') === null, 'no scratchpad during the diagnostic');
@@ -483,6 +489,7 @@ for (const line of logs.split('\n')) {
 
   }
   await browser.close();
+  await app.stop();
   console.log(failures ? 'EXERCISE CHECK FAILED' : 'EXERCISE CHECK OK');
   process.exit(failures ? 1 : 0);
 })().catch((e) => { console.error('CHECK CRASHED', e); process.exit(1); });
